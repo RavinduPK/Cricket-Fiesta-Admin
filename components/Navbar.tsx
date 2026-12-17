@@ -1,7 +1,16 @@
 import React from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
-import { ShieldCheck, PlusCircle, Users, PlayCircle, Table, UserCheck, GitBranch } from 'lucide-react';
+import {
+  BarChart3,
+  ShieldCheck,
+  PlusCircle,
+  Users,
+  PlayCircle,
+  Table,
+  UserCheck,
+  GitBranch,
+} from 'lucide-react';
 
 export default function Navbar() {
   return (
@@ -33,7 +42,7 @@ export default function Navbar() {
           </div>
         </Link>
 
-        <div className="flex items-center gap-2 sm:gap-3 text-sm font-semibold">
+        <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3 text-sm font-semibold">
           <Link
             href="/matches"
             className="flex items-center gap-1.5 text-white/90 hover:text-white px-3 py-1.5 rounded-lg hover:bg-blue-600 transition"
@@ -63,6 +72,13 @@ export default function Navbar() {
             Points Table
           </Link>
           <Link
+            href="/stats"
+            className="flex items-center gap-1.5 text-white/90 hover:text-white px-3 py-1.5 rounded-lg hover:bg-blue-600 transition"
+          >
+            <BarChart3 className="w-4 h-4" />
+            Stats
+          </Link>
+          <Link
             href="/registration"
             className="flex items-center gap-1.5 text-white/90 hover:text-white px-3 py-1.5 rounded-lg hover:bg-blue-600 transition"
           >
@@ -70,7 +86,7 @@ export default function Navbar() {
             Registration
           </Link>
           <Link
-            href="/matches/new"
+            href="/matches/schedule"
             className="flex items-center gap-1.5 bg-white hover:bg-blue-50 text-blue-700 px-3.5 py-1.5 rounded-lg shadow-sm transition font-bold"
           >
             <PlusCircle className="w-4 h-4" />

@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '@/lib/supabaseClient';
 import { RegistrationSettings } from '@/types/cricket';
+import { encodeMatchRules } from '@/lib/matchRules';
 
 const PLAYER_COUNT_OPTIONS = [
   { count: 5, label: '5 Players (Mini Cricket / 5-a-side)' },
@@ -35,10 +36,71 @@ const PLAYER_COUNT_OPTIONS = [
   { count: 16, label: '16 Players (Full Squad + Extra)' },
 ];
 
+function getErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error) return error.message;
+  if (!error || typeof error !== 'object') return fallback;
+
+  const details: string[] = [];
+  if ('message' in error && typeof error.message === 'string') details.push(error.message);
+  if ('details' in error && typeof error.details === 'string' && error.details) {
+    details.push(error.details);
+  }
+  if ('hint' in error && typeof error.hint === 'string' && error.hint) {
+    details.push(`Hint: ${error.hint}`);
+  }
+  if ('code' in error && typeof error.code === 'string' && error.code) {
+    details.push(`Code: ${error.code}`);
+  }
+
+  return details.join(' ') || fallback;
+}
+
+async function syncMatchWicketLimits(requiredPlayerCount: number): Promise<number> {
+  const { data: matches, error: loadError } = await supabase
+    .from('matches')
+    .select('id, status_note');
+  if (loadError) throw loadError;
+  if (!matches?.length) return 0;
+
+  const updateResults = await Promise.all(
+    matches.map(async (match) => {
+      const updatePayload = {
+        max_wickets: requiredPlayerCount,
+        status_note: encodeMatchRules(match.status_note, {
+          maxWickets: requiredPlayerCount,
+        }),
+      };
+      let { error } = await supabase
+        .from('matches')
+        .update(updatePayload)
+        .eq('id', match.id);
+
+      if (error?.message.toLowerCase().includes('max_wickets')) {
+        const retry = await supabase
+          .from('matches')
+          .update({ status_note: updatePayload.status_note })
+          .eq('id', match.id);
+        error = retry.error;
+      }
+
+      return error;
+    })
+  );
+  const failedUpdates = updateResults.filter((error) => error !== null);
+  if (failedUpdates.length > 0) {
+    throw new Error(
+      `Could not update max wickets for ${failedUpdates.length} of ${matches.length} matches. ${failedUpdates[0]?.message || ''}`.trim()
+    );
+  }
+
+  return matches.length;
+}
+
 export default function AdminRegistrationSettingsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [saveSuccessMessage, setSaveSuccessMessage] = useState('');
   const [dbError, setDbError] = useState<string | null>(null);
 
   // Stats
@@ -131,6 +193,7 @@ export default function AdminRegistrationSettingsPage() {
     if (e) e.preventDefault();
     setSaving(true);
     setSaveSuccess(false);
+    setSaveSuccessMessage('');
     setDbError(null);
 
     const payload: RegistrationSettings = {
@@ -141,55 +204,89 @@ export default function AdminRegistrationSettingsPage() {
       updated_at: new Date().toISOString(),
     };
 
-    let localUpdated = false;
     try {
-      const localRes = await fetch('http://localhost:3002/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (localRes.ok) localUpdated = true;
-    } catch (err) {
-      console.warn('Direct local API update failed:', err);
-    }
+      let localUpdated = false;
+      try {
+        const localRes = await fetch('http://localhost:3002/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (localRes.ok) localUpdated = true;
+      } catch (err) {
+        console.warn('Direct local API update failed:', err);
+      }
 
-    try {
-      const { error } = await supabase
-        .from('registration_settings')
-        .upsert(payload, { onConflict: 'id' });
+      let registrationSaved = false;
+      let registrationWarning: string | null = null;
+      try {
+        const { error } = await supabase
+          .from('registration_settings')
+          .upsert(payload, { onConflict: 'id' });
 
-      if (error) {
-        if (
-          error.message.includes('does not exist') ||
-          error.message.includes('relation') ||
-          error.code === '42P01'
-        ) {
-          if (localUpdated) {
-            setSaveSuccess(true);
-            setTimeout(() => setSaveSuccess(false), 4000);
-            setDbError(
-              'Settings saved to Registration Portal! Note: Table "registration_settings" is not created in Supabase yet. Please run the SQL migration below in Supabase for cloud sync.'
-            );
+        if (error) {
+          if (
+            error.message.includes('does not exist') ||
+            error.message.includes('relation') ||
+            error.code === '42P01'
+          ) {
+            if (localUpdated) {
+              registrationSaved = true;
+              registrationWarning =
+                'Settings saved to Registration Portal, but registration_settings is not created in Supabase. Run the SQL migration below for cloud sync.';
+            } else {
+              setDbError(
+                'Supabase error: Table "registration_settings" does not exist yet. Please execute the SQL migration below in Supabase SQL editor.'
+              );
+              setShowSqlModal(true);
+              return;
+            }
           } else {
-            setDbError(
-              'Supabase error: Table "registration_settings" does not exist yet. Please execute the SQL migration below in Supabase SQL editor.'
-            );
-            setShowSqlModal(true);
+            throw error;
           }
         } else {
-          throw error;
+          registrationSaved = true;
         }
-      } else {
-        setSaveSuccess(true);
-        setTimeout(() => setSaveSuccess(false), 4000);
+      } catch (err) {
+        if (localUpdated) {
+          registrationSaved = true;
+          registrationWarning =
+            'Settings saved to the Registration Portal, but Supabase registration settings could not be updated.';
+          console.error('Failed to sync registration settings to Supabase:', err);
+        } else {
+          console.error('Failed to save settings:', err);
+          setDbError(getErrorMessage(err, 'Failed to update registration settings.'));
+          return;
+        }
       }
-    } catch (err: any) {
-      if (localUpdated) {
+
+      if (!registrationSaved) return;
+
+      try {
+        const updatedMatches = await syncMatchWicketLimits(requiredPlayerCount);
         setSaveSuccess(true);
-        setTimeout(() => setSaveSuccess(false), 4000);
-      } else {
-        console.error('Failed to save settings:', err);
-        setDbError(err?.message || 'Failed to update registration settings.');
+        setSaveSuccessMessage(
+          updatedMatches > 0
+            ? `Registration settings saved. Max wickets set to ${requiredPlayerCount} for all ${updatedMatches} matches.`
+            : 'Registration settings saved. New fixtures will use the selected squad size as max wickets.'
+        );
+        setTimeout(() => {
+          setSaveSuccess(false);
+          setSaveSuccessMessage('');
+        }, 5000);
+        if (registrationWarning) setDbError(registrationWarning);
+      } catch (err) {
+        console.error('Failed to sync squad size to match settings:', err);
+        setSaveSuccess(true);
+        setSaveSuccessMessage('Registration settings were saved, but match wicket limits were not fully synced.');
+        setTimeout(() => {
+          setSaveSuccess(false);
+          setSaveSuccessMessage('');
+        }, 5000);
+        const message = getErrorMessage(err, 'Unknown sync error.');
+        setDbError(
+          `Squad size was saved, but match wicket limits could not be fully synced: ${message}`
+        );
       }
     } finally {
       setSaving(false);
@@ -217,11 +314,26 @@ VALUES ('default', true, 11, 'Team registration for Cricket Fiesta 27 is current
 ON CONFLICT (id) DO NOTHING;
 
 ALTER TABLE registration_settings ENABLE ROW LEVEL SECURITY;
-CREATE POLICY "Public Read Registration Settings" ON registration_settings FOR SELECT USING (true);
-CREATE POLICY "Public Update Registration Settings" ON registration_settings FOR UPDATE USING (true);
-CREATE POLICY "Public Insert Registration Settings" ON registration_settings FOR INSERT WITH CHECK (true);
+GRANT SELECT, INSERT, UPDATE ON TABLE registration_settings TO anon, authenticated;
 
-ALTER PUBLICATION supabase_realtime ADD TABLE registration_settings;`;
+DROP POLICY IF EXISTS "Public Read Registration Settings" ON registration_settings;
+DROP POLICY IF EXISTS "Public Update Registration Settings" ON registration_settings;
+DROP POLICY IF EXISTS "Public Insert Registration Settings" ON registration_settings;
+CREATE POLICY "Public Read Registration Settings" ON registration_settings FOR SELECT TO anon, authenticated USING (true);
+CREATE POLICY "Public Update Registration Settings" ON registration_settings FOR UPDATE TO anon, authenticated USING (true) WITH CHECK (true);
+CREATE POLICY "Public Insert Registration Settings" ON registration_settings FOR INSERT TO anon, authenticated WITH CHECK (true);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_publication_tables
+    WHERE pubname = 'supabase_realtime'
+      AND schemaname = 'public'
+      AND tablename = 'registration_settings'
+  ) THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.registration_settings;
+  END IF;
+END $$;`;
 
   return (
     <div className="space-y-8 max-w-5xl mx-auto">
@@ -283,7 +395,7 @@ ALTER PUBLICATION supabase_realtime ADD TABLE registration_settings;`;
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
             <div>
-              <h3 className="font-bold text-sm text-amber-950">Database Setup Required</h3>
+              <h3 className="font-bold text-sm text-amber-950">Registration Settings Could Not Be Saved</h3>
               <p className="text-xs text-amber-800 mt-0.5 leading-relaxed">{dbError}</p>
             </div>
           </div>
@@ -312,7 +424,7 @@ ALTER PUBLICATION supabase_realtime ADD TABLE registration_settings;`;
         <div className="p-4 bg-emerald-50 border border-emerald-300 rounded-2xl text-emerald-900 flex items-center gap-3 shadow-sm animate-fade-in">
           <CheckCircle2 className="w-5 h-5 text-emerald-600 flex-shrink-0" />
           <p className="text-sm font-bold">
-            ✓ Registration settings updated successfully! Changes are live immediately on the Registration Portal.
+            ✓ {saveSuccessMessage || 'Registration settings updated successfully!'}
           </p>
         </div>
       )}

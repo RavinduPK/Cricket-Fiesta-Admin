@@ -17,9 +17,15 @@ import {
   Zap,
   AlertTriangle,
   Edit3,
+  Trash2,
 } from 'lucide-react';
 import { supabase } from '@/lib/supabaseClient';
-import { getMatchBallsPerOver, getMatchMaxWickets, parseMatchRules } from '@/lib/matchRules';
+import {
+  encodeMatchRules,
+  getMatchBallsPerOver,
+  getMatchMaxWickets,
+  parseMatchRules,
+} from '@/lib/matchRules';
 import { Match, Team } from '@/types/cricket';
 import TeamLogo from '@/components/TeamLogo';
 
@@ -28,6 +34,24 @@ interface MatchWithTeams extends Omit<Match, 'team_a' | 'team_b' | 'team_a_id' |
   team_b_id?: string | null;
   team_a?: Team | null;
   team_b?: Team | null;
+}
+
+interface MatchEditForm {
+  stageName: string;
+  teamAId: string;
+  teamBId: string;
+  matchDate: string;
+  totalOvers: number;
+  maxWickets: number;
+  ballsPerOver: number;
+  venue: string;
+}
+
+function toLocalDateTime(value?: string | null): string {
+  const date = value ? new Date(value) : new Date();
+  if (Number.isNaN(date.getTime())) return '';
+  date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
+  return date.toISOString().slice(0, 16);
 }
 
 function extractSlotName(statusNote: string | null | undefined, slot: 'A' | 'B'): string {
@@ -98,6 +122,13 @@ export default function MatchesPage() {
   const [loading, setLoading] = useState(true);
   const [autoAdvanceNotice, setAutoAdvanceNotice] = useState<string | null>(null);
   const [autoAdvancing, setAutoAdvancing] = useState(false);
+  const [deletingMatchId, setDeletingMatchId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [matchToDelete, setMatchToDelete] = useState<MatchWithTeams | null>(null);
+  const [editingMatch, setEditingMatch] = useState<MatchWithTeams | null>(null);
+  const [editForm, setEditForm] = useState<MatchEditForm | null>(null);
+  const [savingMatchEdit, setSavingMatchEdit] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
 
   // Assign Qualified Teams Modal
   const [qualifyingMatch, setQualifyingMatch] = useState<MatchWithTeams | null>(null);
@@ -235,6 +266,152 @@ export default function MatchesPage() {
     fetchData();
   }, []);
 
+  const handleDeleteMatch = async () => {
+    if (!matchToDelete) return;
+    const match = matchToDelete;
+    const teamsLabel = [match.team_a?.name, match.team_b?.name].filter(Boolean).join(' vs ');
+    const matchLabel = `Match #${match.match_number ?? '—'}${teamsLabel ? ` (${teamsLabel})` : ''}`;
+    setDeletingMatchId(match.id);
+    setDeleteError(null);
+    try {
+      const { data, error } = await supabase
+        .from('matches')
+        .delete()
+        .eq('id', match.id)
+        .select('id')
+        .maybeSingle();
+
+      if (error) throw error;
+      if (!data) {
+        throw new Error(`${matchLabel} could not be found or removed.`);
+      }
+
+      setMatches((previous) => previous.filter((item) => item.id !== match.id));
+      setMatchToDelete(null);
+      setDeleteError(null);
+    } catch (error) {
+      setDeleteError(
+        error instanceof Error ? error.message : 'Failed to remove the match.'
+      );
+    } finally {
+      setDeletingMatchId(null);
+    }
+  };
+
+  const openEditMatch = (match: MatchWithTeams) => {
+    const parsedRules = parseMatchRules(match.status_note);
+    setEditingMatch(match);
+    setEditForm({
+      stageName: parsedRules.cleanNote || `Match #${match.match_number ?? ''}`,
+      teamAId: match.team_a_id || '',
+      teamBId: match.team_b_id || '',
+      matchDate: toLocalDateTime(match.match_date),
+      totalOvers: match.total_overs,
+      maxWickets: getMatchMaxWickets(match),
+      ballsPerOver: getMatchBallsPerOver(match),
+      venue: match.venue || '',
+    });
+    setEditError(null);
+  };
+
+  const handleSaveMatchEdit = async () => {
+    if (!editingMatch || !editForm) return;
+    if (
+      editForm.teamAId &&
+      editForm.teamBId &&
+      editForm.teamAId === editForm.teamBId
+    ) {
+      setEditError('Team A and Team B must be different.');
+      return;
+    }
+    if (!Number.isInteger(editForm.totalOvers) || editForm.totalOvers < 1 || editForm.totalOvers > 50) {
+      setEditError('Overs must be a whole number between 1 and 50.');
+      return;
+    }
+    if (!Number.isInteger(editForm.ballsPerOver) || editForm.ballsPerOver < 1 || editForm.ballsPerOver > 12) {
+      setEditError('Balls per over must be a whole number between 1 and 12.');
+      return;
+    }
+    if (!Number.isInteger(editForm.maxWickets) || editForm.maxWickets < 1 || editForm.maxWickets > 15) {
+      setEditError('Max wickets must be a whole number between 1 and 15.');
+      return;
+    }
+
+    const matchDate = new Date(editForm.matchDate);
+    if (!editForm.matchDate || Number.isNaN(matchDate.getTime())) {
+      setEditError('Choose a valid match date and time.');
+      return;
+    }
+
+    setSavingMatchEdit(true);
+    setEditError(null);
+    try {
+      const payload = {
+        team_a_id: editForm.teamAId || null,
+        team_b_id: editForm.teamBId || null,
+        match_date: matchDate.toISOString(),
+        total_overs: editForm.totalOvers,
+        max_wickets: editForm.maxWickets,
+        venue: editForm.venue.trim() || null,
+        status_note: encodeMatchRules(editForm.stageName.trim() || null, {
+          ballsPerOver: editForm.ballsPerOver,
+          maxWickets: editForm.maxWickets,
+          dls: parseMatchRules(editingMatch.status_note).dls,
+        }),
+      };
+      let { data, error } = await supabase
+        .from('matches')
+        .update(payload)
+        .eq('id', editingMatch.id)
+        .select('id')
+        .maybeSingle();
+
+      if (error?.message.toLowerCase().includes('max_wickets')) {
+        const fallbackPayload: Partial<typeof payload> = { ...payload };
+        delete fallbackPayload.max_wickets;
+        const retry = await supabase
+          .from('matches')
+          .update(fallbackPayload)
+          .eq('id', editingMatch.id)
+          .select('id')
+          .maybeSingle();
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (error) throw error;
+      if (!data) throw new Error('The match could not be found or updated.');
+
+      const teamA = allTeams.find((team) => team.id === editForm.teamAId) || null;
+      const teamB = allTeams.find((team) => team.id === editForm.teamBId) || null;
+      setMatches((previous) =>
+        previous.map((match) =>
+          match.id === editingMatch.id
+            ? {
+                ...match,
+                status_note: payload.status_note,
+                team_a_id: editForm.teamAId || null,
+                team_b_id: editForm.teamBId || null,
+                team_a: teamA,
+                team_b: teamB,
+                match_date: matchDate.toISOString(),
+                total_overs: editForm.totalOvers,
+                max_wickets: editForm.maxWickets,
+                balls_per_over: editForm.ballsPerOver,
+                venue: editForm.venue.trim() || undefined,
+              }
+            : match
+        )
+      );
+      setEditingMatch(null);
+      setEditForm(null);
+    } catch (error) {
+      setEditError(error instanceof Error ? error.message : 'Failed to update the match.');
+    } finally {
+      setSavingMatchEdit(false);
+    }
+  };
+
   const openAssignModal = (match: MatchWithTeams) => {
     setQualifyingMatch(match);
     const slotA = extractSlotName(match.status_note, 'A');
@@ -357,6 +534,14 @@ export default function MatchesPage() {
           <p className="text-sm text-slate-600">Fixtures, live scoring console, and results</p>
         </div>
         <div className="flex items-center gap-2">
+          <Link
+            href="/matches/schedule"
+            className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-2 rounded-xl text-xs font-bold shadow-xs transition"
+            title="Add one match without replacing existing fixtures"
+          >
+            <PlusCircle className="w-3.5 h-3.5" />
+            <span>Add Match</span>
+          </Link>
           <button
             onClick={fetchData}
             className="flex items-center gap-1.5 px-3 py-2 text-blue-700 hover:bg-blue-50 bg-white border border-blue-200 rounded-xl shadow-xs text-xs font-bold transition"
@@ -367,12 +552,12 @@ export default function MatchesPage() {
           </button>
           {matches.length > 0 && (
             <Link
-              href="/matches/schedule?mode=edit"
+              href="/matches/schedule"
               className="flex items-center gap-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-3.5 py-2 rounded-xl text-xs font-bold shadow-xs transition"
-              title="Edit tournament fixtures"
+              title="View locked fixtures and add new matches"
             >
-              <Edit3 className="w-3.5 h-3.5 text-indigo-600" />
-              <span>Edit Fixtures</span>
+              <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+              <span>View Fixtures</span>
             </Link>
           )}
         </div>
@@ -393,6 +578,13 @@ export default function MatchesPage() {
             <Link
               href="/matches/schedule"
               className="inline-flex items-center gap-2 px-5 py-2.5 bg-gradient-to-r from-blue-700 to-indigo-600 hover:from-blue-800 hover:to-indigo-700 text-white font-bold rounded-xl text-sm shadow-md transition"
+            >
+              <PlusCircle className="w-4 h-4" />
+              Add Match
+            </Link>
+            <Link
+              href="/matches/schedule"
+              className="inline-flex items-center gap-2 px-5 py-2.5 bg-white hover:bg-blue-50 text-blue-800 border border-blue-200 font-bold rounded-xl text-sm transition"
             >
               <Calendar className="w-4 h-4" />
               Schedule Tournament Fixtures
@@ -558,10 +750,235 @@ export default function MatchesPage() {
                       Open Scorer
                     </Link>
                   )}
+                  <button
+                    type="button"
+                    disabled
+                    title="Saved fixtures are locked. Add a new match instead."
+                    className="px-3 py-2 bg-slate-100 text-slate-400 border border-slate-200 rounded-xl text-xs font-bold cursor-not-allowed flex items-center gap-1.5"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    Match Locked
+                  </button>
+                  <button
+                    type="button"
+                    disabled
+                    title="Saved fixtures cannot be removed."
+                    className="px-3 py-2 bg-slate-100 text-slate-400 border border-slate-200 rounded-xl text-xs font-bold cursor-not-allowed flex items-center gap-1.5"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Locked
+                  </button>
                 </div>
               </div>
             );
           })}
+        </div>
+      )}
+
+      {editingMatch && editForm && (
+        <div className="fixed inset-0 z-50 bg-blue-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-xl w-full p-6 sm:p-7 border border-blue-200 shadow-2xl space-y-5">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-lg font-extrabold text-blue-950">Edit Match</h3>
+                <p className="text-xs text-slate-500">
+                  Match #{editingMatch.match_number ?? '—'} · Update this fixture without replacing the tournament schedule.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingMatch(null);
+                  setEditForm(null);
+                }}
+                disabled={savingMatchEdit}
+                className="p-1.5 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-100 transition"
+                aria-label="Close edit match dialog"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {editError && (
+              <div role="alert" className="p-3 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl">
+                {editError}
+              </div>
+            )}
+
+            {editingMatch.status !== 'upcoming' && (
+              <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3">
+                This match has started or finished. Team assignments are locked to preserve its score history.
+              </p>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label className="text-xs font-bold text-blue-950 space-y-1.5">
+                <span>Stage / match title</span>
+                <input
+                  type="text"
+                  value={editForm.stageName}
+                  disabled={editingMatch.status !== 'upcoming' || savingMatchEdit}
+                  onChange={(event) => setEditForm({ ...editForm, stageName: event.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl border border-blue-200 bg-white text-sm disabled:bg-slate-100"
+                />
+              </label>
+              <label className="text-xs font-bold text-blue-950 space-y-1.5">
+                <span>Team A</span>
+                <select
+                  value={editForm.teamAId}
+                  disabled={editingMatch.status !== 'upcoming' || savingMatchEdit}
+                  onChange={(event) => setEditForm({ ...editForm, teamAId: event.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl border border-blue-200 bg-white text-sm disabled:bg-slate-100"
+                >
+                  <option value="">TBD</option>
+                  {allTeams.map((team) => (
+                    <option key={team.id} value={team.id}>{team.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-xs font-bold text-blue-950 space-y-1.5">
+                <span>Team B</span>
+                <select
+                  value={editForm.teamBId}
+                  disabled={editingMatch.status !== 'upcoming' || savingMatchEdit}
+                  onChange={(event) => setEditForm({ ...editForm, teamBId: event.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl border border-blue-200 bg-white text-sm disabled:bg-slate-100"
+                >
+                  <option value="">TBD</option>
+                  {allTeams.map((team) => (
+                    <option key={team.id} value={team.id}>{team.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-xs font-bold text-blue-950 space-y-1.5">
+                <span>Date and time</span>
+                <input
+                  type="datetime-local"
+                  required
+                  value={editForm.matchDate}
+                  disabled={savingMatchEdit}
+                  onChange={(event) => setEditForm({ ...editForm, matchDate: event.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl border border-blue-200 bg-white text-sm disabled:bg-slate-100"
+                />
+              </label>
+              <label className="text-xs font-bold text-blue-950 space-y-1.5">
+                <span>Venue</span>
+                <input
+                  type="text"
+                  value={editForm.venue}
+                  disabled={savingMatchEdit}
+                  onChange={(event) => setEditForm({ ...editForm, venue: event.target.value })}
+                  className="w-full px-3 py-2.5 rounded-xl border border-blue-200 bg-white text-sm disabled:bg-slate-100"
+                />
+              </label>
+              <label className="text-xs font-bold text-blue-950 space-y-1.5">
+                <span>Overs per innings</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={editForm.totalOvers}
+                  disabled={editingMatch.status !== 'upcoming' || savingMatchEdit}
+                  onChange={(event) => setEditForm({ ...editForm, totalOvers: Number(event.target.value) })}
+                  className="w-full px-3 py-2.5 rounded-xl border border-blue-200 bg-white text-sm disabled:bg-slate-100"
+                />
+              </label>
+              <label className="text-xs font-bold text-blue-950 space-y-1.5">
+                <span>Balls per over</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={12}
+                  value={editForm.ballsPerOver}
+                  disabled={editingMatch.status !== 'upcoming' || savingMatchEdit}
+                  onChange={(event) => setEditForm({ ...editForm, ballsPerOver: Number(event.target.value) })}
+                  className="w-full px-3 py-2.5 rounded-xl border border-blue-200 bg-white text-sm disabled:bg-slate-100"
+                />
+              </label>
+              <label className="text-xs font-bold text-blue-950 space-y-1.5">
+                <span>Maximum wickets</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={15}
+                  value={editForm.maxWickets}
+                  disabled={editingMatch.status !== 'upcoming' || savingMatchEdit}
+                  onChange={(event) => setEditForm({ ...editForm, maxWickets: Number(event.target.value) })}
+                  className="w-full px-3 py-2.5 rounded-xl border border-blue-200 bg-white text-sm disabled:bg-slate-100"
+                />
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingMatch(null);
+                  setEditForm(null);
+                }}
+                disabled={savingMatchEdit}
+                className="px-4 py-2 rounded-xl text-sm font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveMatchEdit}
+                disabled={savingMatchEdit}
+                className="px-4 py-2 rounded-xl text-sm font-bold bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-50 flex items-center gap-2"
+              >
+                <Check className="w-4 h-4" />
+                {savingMatchEdit ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {matchToDelete && (
+        <div className="fixed inset-0 z-50 bg-blue-950/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 border border-red-200 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-100 text-red-700 flex items-center justify-center flex-shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-lg font-extrabold text-blue-950">Remove this match?</h3>
+                <p className="text-sm text-slate-600 mt-1">
+                  Match #{matchToDelete.match_number ?? '—'}: {matchToDelete.team_a?.name || 'TBD'} vs {matchToDelete.team_b?.name || 'TBD'}
+                </p>
+              </div>
+            </div>
+            <p className="text-xs text-red-700 bg-red-50 border border-red-100 rounded-xl p-3">
+              The match and its score data will be permanently removed. This cannot be undone.
+            </p>
+            {deleteError && (
+              <div role="alert" className="p-3 bg-red-50 border border-red-200 text-red-700 text-sm rounded-xl">
+                {deleteError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setMatchToDelete(null);
+                  setDeleteError(null);
+                }}
+                disabled={deletingMatchId === matchToDelete.id}
+                className="px-4 py-2 rounded-xl text-sm font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleDeleteMatch}
+                disabled={deletingMatchId === matchToDelete.id}
+                className="px-4 py-2 rounded-xl text-sm font-bold bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {deletingMatchId === matchToDelete.id ? 'Removing...' : 'Confirm Remove'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

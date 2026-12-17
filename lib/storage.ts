@@ -121,3 +121,24 @@ export async function uploadAsset(
     return { url: null, error: msg };
   }
 }
+
+export async function deleteStoredAsset(publicUrl: string | null): Promise<string | null> {
+  if (!publicUrl) return null;
+
+  const bucketPath = `/storage/v1/object/public/${BUCKET_NAME}/`;
+  const bucketPathIndex = publicUrl.indexOf(bucketPath);
+  if (bucketPathIndex < 0) return null;
+
+  const encodedFilePath = publicUrl
+    .slice(bucketPathIndex + bucketPath.length)
+    .split('?')[0];
+  const filePath = encodedFilePath
+    .split('/')
+    .map((segment) => decodeURIComponent(segment))
+    .join('/');
+
+  if (!filePath) return null;
+
+  const { error } = await supabase.storage.from(BUCKET_NAME).remove([filePath]);
+  return error?.message || null;
+}

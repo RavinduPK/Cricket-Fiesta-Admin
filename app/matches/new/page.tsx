@@ -129,7 +129,7 @@ export default function NewMatchPage() {
                 className="w-full bg-white border border-blue-200 rounded-xl px-4 py-2.5 text-blue-950 text-sm focus:outline-none focus:border-blue-600"
               >
                 {teams.map((t) => (
-                  <option key={t.id} value={t.id}>
+                  <option key={t.id} value={t.id} disabled={t.id === teamBId}>
                     {t.name} ({t.short_name})
                   </option>
                 ))}
@@ -147,7 +147,7 @@ export default function NewMatchPage() {
                 className="w-full bg-white border border-blue-200 rounded-xl px-4 py-2.5 text-blue-950 text-sm focus:outline-none focus:border-blue-600"
               >
                 {teams.map((t) => (
-                  <option key={t.id} value={t.id}>
+                  <option key={t.id} value={t.id} disabled={t.id === teamAId}>
                     {t.name} ({t.short_name})
                   </option>
                 ))}

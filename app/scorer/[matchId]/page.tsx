@@ -14,7 +14,6 @@ import {
   CheckCircle2,
   PauseCircle,
   Coins,
-  Users,
 } from 'lucide-react';
 import { supabase } from '@/lib/supabaseClient';
 import {
@@ -44,6 +43,32 @@ function ballsToOvers(balls: number, ballsPerOver: number = 6): number {
   return Number((Math.floor(safeBalls / ballsPerOver) + (safeBalls % ballsPerOver) / 10).toFixed(1));
 }
 
+interface BowlingDelivery {
+  id?: string;
+  over_number: number;
+  ball_number: number;
+  bowler_id: string | null;
+  batter_runs: number;
+  extra_runs: number;
+  extra_type: 'wide' | 'no_ball' | 'bye' | 'leg_bye' | 'penalty' | null;
+  is_wicket: boolean;
+  wicket_type?: string | null;
+  created_at?: string;
+}
+
+function getBowlerRunsConceded(delivery: BowlingDelivery): number {
+  return (
+    delivery.batter_runs +
+    (delivery.extra_type === 'wide' || delivery.extra_type === 'no_ball'
+      ? delivery.extra_runs
+      : 0)
+  );
+}
+
+function isBowlerCreditedWicket(delivery: BowlingDelivery): boolean {
+  return delivery.is_wicket && !/run[\s_-]?out/i.test(delivery.wicket_type || '');
+}
+
 export default function ScorerPage() {
   const params = useParams();
   const matchId = params.matchId as string;
@@ -55,6 +80,9 @@ export default function ScorerPage() {
   const [teamBPlayers, setTeamBPlayers] = useState<Player[]>([]);
   const [scorecard, setScorecard] = useState<ScorecardSummary | null>(null);
   const [recentBalls, setRecentBalls] = useState<string[]>([]);
+  const [currentInningsDeliveries, setCurrentInningsDeliveries] = useState<BowlingDelivery[]>([]);
+  const [currentBowlerId, setCurrentBowlerId] = useState('');
+  const [selectedBowlerId, setSelectedBowlerId] = useState('');
   const [firstInningsSummary, setFirstInningsSummary] = useState<{
     teamName: string;
     runs: number;
@@ -75,18 +103,38 @@ export default function ScorerPage() {
       scorecard: ScorecardSummary;
       recentBalls: string[];
       dismissedIds: string[];
+      currentInningsDeliveries: BowlingDelivery[];
+      currentBowlerId: string;
     }[]
   >([]);
+  const [showBowlerModal, setShowBowlerModal] = useState(false);
   const liveStateRef = React.useRef<{
     match: Match | null;
     scorecard: ScorecardSummary | null;
     recentBalls: string[];
     dismissedIds: string[];
-  }>({ match: null, scorecard: null, recentBalls: [], dismissedIds: [] });
+    currentInningsDeliveries: BowlingDelivery[];
+    currentBowlerId: string;
+  }>({
+    match: null,
+    scorecard: null,
+    recentBalls: [],
+    dismissedIds: [],
+    currentInningsDeliveries: [],
+    currentBowlerId: '',
+  });
 
   React.useEffect(() => {
-    liveStateRef.current = { match, scorecard, recentBalls, dismissedIds };
-  }, [match, scorecard, recentBalls, dismissedIds]);
+    liveStateRef.current = {
+      ...liveStateRef.current,
+      match,
+      scorecard,
+      recentBalls,
+      dismissedIds,
+      currentInningsDeliveries,
+      currentBowlerId,
+    };
+  }, [match, scorecard, recentBalls, dismissedIds, currentInningsDeliveries, currentBowlerId]);
 
   // Modals
   const [showPauseModal, setShowPauseModal] = useState(false);
@@ -206,6 +254,10 @@ export default function ScorerPage() {
   useEffect(() => {
     async function loadMatchData() {
       setLoading(true);
+      setCurrentBowlerId('');
+      setSelectedBowlerId('');
+      setCurrentInningsDeliveries([]);
+      setShowBowlerModal(false);
       const { data: matchData } = await supabase
         .from('matches')
         .select('*')
@@ -266,9 +318,25 @@ export default function ScorerPage() {
           const inn1Balls = inn1.data?.total_overs_bowled
             ? oversToBalls(Number(inn1.data.total_overs_bowled), matchBpo)
             : 0;
-          const allDels = delsRes.data || [];
-          const currentInningsDels =
-            sc.data.current_innings === 2 ? allDels.slice(inn1Balls) : allDels;
+          const allDels: BowlingDelivery[] = delsRes.data || [];
+          let currentInningsDels = allDels;
+          if (sc.data.current_innings === 2) {
+            const firstInningsEnd = inn1.data?.created_at
+              ? new Date(inn1.data.created_at).getTime()
+              : 0;
+            if (firstInningsEnd > 0) {
+              const secondInningsStart = allDels.findIndex(
+                (delivery) =>
+                  delivery.created_at &&
+                  new Date(delivery.created_at).getTime() > firstInningsEnd
+              );
+              currentInningsDels =
+                secondInningsStart >= 0 ? allDels.slice(secondInningsStart) : [];
+            } else {
+              currentInningsDels = allDels.slice(inn1Balls);
+            }
+          }
+          setCurrentInningsDeliveries(currentInningsDels);
 
           const outList = currentInningsDels
             .filter((d: any) => d.is_wicket && d.dismissed_player_id)
@@ -281,6 +349,38 @@ export default function ScorerPage() {
             ...sc.data,
             striker_id: sc.data.striker_id || unout[0]?.id,
             non_striker_id: sc.data.non_striker_id || unout[1]?.id,
+          };
+
+          const currentLegalBalls = oversToBalls(Number(sc.data.overs || 0), matchBpo);
+          const activeOverIndex = Math.floor(currentLegalBalls / matchBpo);
+          const currentOverDeliveries = currentInningsDels.filter(
+            (delivery) => delivery.over_number === activeOverIndex
+          );
+          const lastOverBowler = [...currentOverDeliveries]
+            .reverse()
+            .find((delivery) => delivery.bowler_id)?.bowler_id;
+          const activeBowlerId =
+            lastOverBowler ||
+            (currentOverDeliveries.length === 0 ? resolvedCard.bowler_id || '' : '');
+          const inningsHasEnded =
+            (sc.data.current_innings === 1 &&
+              (currentLegalBalls >= (matchData.total_overs || 20) * matchBpo ||
+                sc.data.wickets >= getMatchMaxWickets(matchData))) ||
+            matchData.status === 'completed';
+          const canSelectBowler =
+            matchData.status !== 'upcoming' &&
+            matchData.status !== 'suspended' &&
+            matchData.status !== 'abandoned';
+          setCurrentBowlerId(activeBowlerId);
+          setSelectedBowlerId(activeBowlerId);
+          setShowBowlerModal(!activeBowlerId && !inningsHasEnded && canSelectBowler);
+          liveStateRef.current = {
+            match: matchData,
+            scorecard: resolvedCard,
+            recentBalls: [],
+            dismissedIds: outList,
+            currentInningsDeliveries,
+            currentBowlerId: activeBowlerId,
           };
 
           setScorecard(resolvedCard);
@@ -318,7 +418,12 @@ export default function ScorerPage() {
           }
 
           setRecentBalls(loadedBalls);
+          liveStateRef.current.recentBalls = loadedBalls;
         } else {
+          setCurrentInningsDeliveries([]);
+          setCurrentBowlerId('');
+          setSelectedBowlerId('');
+          setShowBowlerModal(false);
           const initialScore: ScorecardSummary = {
             match_id: matchId,
             current_innings: 1,
@@ -332,6 +437,7 @@ export default function ScorerPage() {
             striker_balls: 0,
             non_striker_runs: 0,
             non_striker_balls: 0,
+            bowler_id: null,
             bowler_overs: 0.0,
             bowler_maidens: 0,
             bowler_runs: 0,
@@ -339,6 +445,14 @@ export default function ScorerPage() {
             recent_balls: '',
           };
           setScorecard(initialScore);
+          liveStateRef.current = {
+            match: matchData,
+            scorecard: initialScore,
+            recentBalls: [],
+            dismissedIds: [],
+            currentInningsDeliveries: [],
+            currentBowlerId: '',
+          };
         }
       }
       setLoading(false);
@@ -358,6 +472,16 @@ export default function ScorerPage() {
   const bowlingTeam = scorecard?.batting_team_id === teamA?.id ? teamB : teamA;
   const currentBattingPlayers =
     scorecard?.batting_team_id === teamA?.id ? teamAPlayers : teamBPlayers;
+  const currentBowlingPlayers =
+    scorecard?.bowling_team_id === teamA?.id ? teamAPlayers : teamBPlayers;
+  const usedBowlerIds = new Set(
+    currentInningsDeliveries
+      .map((delivery) => delivery.bowler_id)
+      .filter((bowlerId): bowlerId is string => Boolean(bowlerId))
+  );
+  const availableBowlers = currentBowlingPlayers.filter(
+    (player) => !usedBowlerIds.has(player.id)
+  );
 
   const activeStriker =
     currentBattingPlayers.find((p) => p.id === scorecard?.striker_id) ||
@@ -429,6 +553,36 @@ export default function ScorerPage() {
     });
   };
 
+  const handleConfirmBowler = () => {
+    if (!scorecard) return;
+    const bowler = availableBowlers.find((player) => player.id === selectedBowlerId);
+    if (!bowler) return;
+
+    const updatedScorecard: ScorecardSummary = {
+      ...scorecard,
+      bowler_id: bowler.id,
+      bowler_overs: 0,
+      bowler_runs: 0,
+      bowler_wickets: 0,
+    };
+    liveStateRef.current = {
+      ...liveStateRef.current,
+      scorecard: updatedScorecard,
+      currentBowlerId: bowler.id,
+    };
+    setScorecard(updatedScorecard);
+    setCurrentBowlerId(bowler.id);
+    setShowBowlerModal(false);
+    setStatusFeedback(`${bowler.name} selected to bowl this over.`);
+    syncQueueRef.current = syncQueueRef.current.then(async () => {
+      const { error } = await supabase.from('scorecards').upsert(updatedScorecard);
+      if (error) {
+        console.error('Error saving selected bowler:', error);
+        setStatusFeedback(`Could not save bowler selection: ${error.message}`);
+      }
+    });
+  };
+
   // Record a ball with 0ms instant UI update + ordered background Supabase sync queue
   const handleScoreBall = (payload: {
     batterRuns: number;
@@ -442,12 +596,15 @@ export default function ScorerPage() {
     const activeCard = snap.scorecard;
     const activeMatch = snap.match;
     if (!activeCard || !activeMatch) return;
+    const activeBowlerId = snap.currentBowlerId;
 
     const bpo = getMatchBallsPerOver(activeMatch);
     const totalOvs = activeMatch.total_overs || 20;
     const maxB = totalOvs * bpo;
     const maxW = getMatchMaxWickets(activeMatch);
     const currBalls = oversToBalls(activeCard.overs, bpo);
+    const currentOverIndex = Math.floor(currBalls / bpo);
+    const ballInOver = (currBalls % bpo) + 1;
 
     if (
       activeMatch.status === 'completed' ||
@@ -459,6 +616,12 @@ export default function ScorerPage() {
       return;
     }
 
+    if (!activeBowlerId) {
+      setShowBowlerModal(true);
+      setStatusFeedback('Select a bowler before recording the next delivery.');
+      return;
+    }
+
     setStatusFeedback(null);
 
     // Push snapshot for 0ms exact Undo
@@ -466,6 +629,8 @@ export default function ScorerPage() {
       scorecard: activeCard,
       recentBalls: snap.recentBalls,
       dismissedIds: snap.dismissedIds,
+      currentInningsDeliveries: snap.currentInningsDeliveries,
+      currentBowlerId: activeBowlerId,
     });
 
     const runsAdded = payload.batterRuns + payload.extraRuns;
@@ -475,6 +640,40 @@ export default function ScorerPage() {
     const newOvers = ballsToOvers(newTotalBalls, bpo);
     const newRuns = activeCard.runs + runsAdded;
     const newWickets = activeCard.wickets + (payload.isWicket ? 1 : 0);
+    const overEnded = isLegalBall && newTotalBalls % bpo === 0;
+    const legalBallsInOver =
+      snap.currentInningsDeliveries.filter(
+        (delivery) =>
+          delivery.over_number === currentOverIndex &&
+          delivery.extra_type !== 'wide' &&
+          delivery.extra_type !== 'no_ball'
+      ).length + (isLegalBall ? 1 : 0);
+    const bowlerRunsAdded = getBowlerRunsConceded({
+      over_number: currentOverIndex,
+      ball_number: ballInOver,
+      bowler_id: activeBowlerId,
+      batter_runs: payload.batterRuns,
+      extra_runs: payload.extraRuns,
+      extra_type: payload.extraType,
+      is_wicket: payload.isWicket,
+      wicket_type: payload.wicketType || null,
+    });
+    const isBowlerWicket = isBowlerCreditedWicket({
+      over_number: currentOverIndex,
+      ball_number: ballInOver,
+      bowler_id: activeBowlerId,
+      batter_runs: payload.batterRuns,
+      extra_runs: payload.extraRuns,
+      extra_type: payload.extraType,
+      is_wicket: payload.isWicket,
+      wicket_type: payload.wicketType || null,
+    });
+    const sameBowlerOver = activeCard.bowler_id === activeBowlerId;
+    const nextBowlerRuns =
+      (sameBowlerOver ? activeCard.bowler_runs || 0 : 0) + bowlerRunsAdded;
+    const nextBowlerWickets =
+      (sameBowlerOver ? activeCard.bowler_wickets || 0 : 0) +
+      (isBowlerWicket ? 1 : 0);
 
     let ballTag = runsAdded.toString();
     if (payload.isWicket) ballTag = 'W';
@@ -495,10 +694,11 @@ export default function ScorerPage() {
     // Resolve current 2 batters & next batter in batting order
     const batList = activeCard.batting_team_id === teamA?.id ? teamAPlayers : teamBPlayers;
     const unoutNow = batList.filter((p) => !snap.dismissedIds.includes(p.id));
-    let nextStrikerId = activeCard.striker_id || unoutNow[0]?.id;
+    let nextStrikerId = activeCard.striker_id || unoutNow[0]?.id || '';
     let nextNonStrikerId =
       activeCard.non_striker_id ||
-      unoutNow.find((p) => p.id !== nextStrikerId)?.id;
+      unoutNow.find((p) => p.id !== nextStrikerId)?.id ||
+      '';
     let nextStrikerRuns = activeCard.striker_runs + payload.batterRuns;
     let nextStrikerBalls = activeCard.striker_balls + (isLegalBall ? 1 : 0);
     let nextNonStrikerRuns = activeCard.non_striker_runs ?? 0;
@@ -508,8 +708,6 @@ export default function ScorerPage() {
     const deliveryNonStrikerId = nextNonStrikerId;
     let dismissedPlayerId: string | null = null;
     let updatedDismissed = snap.dismissedIds;
-
-    const overEnded = isLegalBall && newTotalBalls % bpo === 0;
 
     if (payload.isWicket) {
       const nonStrikerOut = payload.dismissedEnd === 'non_striker' && Boolean(nextNonStrikerId);
@@ -524,11 +722,11 @@ export default function ScorerPage() {
       );
 
       if (nonStrikerOut) {
-        nextNonStrikerId = incoming?.id;
+        nextNonStrikerId = incoming?.id || '';
         nextNonStrikerRuns = 0;
         nextNonStrikerBalls = 0;
       } else {
-        nextStrikerId = incoming?.id;
+        nextStrikerId = incoming?.id || '';
         nextStrikerRuns = 0;
         nextStrikerBalls = 0;
       }
@@ -536,7 +734,7 @@ export default function ScorerPage() {
       if (overEnded) {
         [nextStrikerId, nextNonStrikerId] = [nextNonStrikerId, nextStrikerId];
         [nextStrikerRuns, nextNonStrikerRuns] = [nextNonStrikerRuns, nextStrikerRuns];
-        [nextStrikerBalls, nextNonStrikerBalls] = [nextStrikerBalls, nextStrikerBalls];
+        [nextStrikerBalls, nextNonStrikerBalls] = [nextNonStrikerBalls, nextStrikerBalls];
       }
     } else {
       const crossingRuns =
@@ -564,7 +762,24 @@ export default function ScorerPage() {
       non_striker_runs: nextNonStrikerRuns,
       non_striker_balls: nextNonStrikerBalls,
       recent_balls: updatedRecent.join(','),
+      bowler_id: overEnded ? null : activeBowlerId,
+      bowler_overs: overEnded ? 0 : ballsToOvers(legalBallsInOver, bpo),
+      bowler_runs: overEnded ? 0 : nextBowlerRuns,
+      bowler_wickets: overEnded ? 0 : nextBowlerWickets,
     };
+
+    const scoredDelivery: BowlingDelivery = {
+      id: `local-${Date.now()}-${ballInOver}`,
+      over_number: currentOverIndex,
+      ball_number: ballInOver,
+      bowler_id: activeBowlerId,
+      batter_runs: payload.batterRuns,
+      extra_runs: payload.extraRuns,
+      extra_type: payload.extraType,
+      is_wicket: payload.isWicket,
+      wicket_type: payload.wicketType || null,
+    };
+    const updatedInningsDeliveries = [...snap.currentInningsDeliveries, scoredDelivery];
 
     // Apply optimistic UI update immediately (0ms delay)
     liveStateRef.current = {
@@ -572,10 +787,18 @@ export default function ScorerPage() {
       scorecard: updatedScorecard,
       recentBalls: updatedRecent,
       dismissedIds: updatedDismissed,
+      currentInningsDeliveries: updatedInningsDeliveries,
+      currentBowlerId: overEnded ? '' : activeBowlerId,
     };
     setDismissedIds(updatedDismissed);
     setRecentBalls(updatedRecent);
+    setCurrentInningsDeliveries(updatedInningsDeliveries);
     setScorecard(updatedScorecard);
+    if (overEnded) {
+      setCurrentBowlerId('');
+      setSelectedBowlerId('');
+      setShowBowlerModal(false);
+    }
 
     // Check 2nd innings match completion synchronously to lock UI immediately
     let matchFinished = false;
@@ -639,8 +862,12 @@ export default function ScorerPage() {
       setStatusFeedback(`Match Finished! ${winMargin}`);
     }
 
-    const currentOverIndex = Math.floor(currBalls / bpo);
-    const ballInOver = (currBalls % bpo) + 1;
+    if (overEnded && !reachedEndOfInnings && !matchFinished) {
+      setSelectedBowlerId('');
+      setShowBowlerModal(true);
+    } else if (reachedEndOfInnings || matchFinished) {
+      setShowBowlerModal(false);
+    }
 
     setPendingSyncCount((c) => c + 1);
     syncQueueRef.current = syncQueueRef.current
@@ -652,6 +879,7 @@ export default function ScorerPage() {
                 match_id: matchId,
                 over_number: currentOverIndex,
                 ball_number: ballInOver,
+                bowler_id: activeBowlerId,
                 batter_id: deliveryBatterId || null,
                 non_striker_id: deliveryNonStrikerId || null,
                 batter_runs: payload.batterRuns,
@@ -764,6 +992,7 @@ export default function ScorerPage() {
     if (!scorecard || !match) return;
     setSubmitting(true);
     try {
+      await syncQueueRef.current;
       let target = scorecard.target_runs || scorecard.runs + 1;
 
       if (dlsState?.enabled) {
@@ -824,6 +1053,7 @@ export default function ScorerPage() {
         non_striker_id: inn2Players[1]?.id,
         non_striker_runs: 0,
         non_striker_balls: 0,
+        bowler_id: null,
         bowler_overs: 0.0,
         bowler_maidens: 0,
         bowler_runs: 0,
@@ -833,8 +1063,20 @@ export default function ScorerPage() {
 
       undoStackRef.current = [];
       setDismissedIds([]);
+      setCurrentInningsDeliveries([]);
+      setCurrentBowlerId('');
+      setSelectedBowlerId('');
+      liveStateRef.current = {
+        ...liveStateRef.current,
+        scorecard: secondInningsCard,
+        recentBalls: [],
+        dismissedIds: [],
+        currentInningsDeliveries: [],
+        currentBowlerId: '',
+      };
       setScorecard(secondInningsCard);
       setRecentBalls([]);
+      setShowBowlerModal(true);
       setEditTarget(String(target));
 
       await supabase.from('scorecards').upsert(secondInningsCard);
@@ -895,7 +1137,50 @@ export default function ScorerPage() {
       };
     }
 
+    const updatedInningsDeliveries = popped
+      ? popped.currentInningsDeliveries
+      : snap.currentInningsDeliveries.slice(0, -1);
+    const restoredBalls = oversToBalls(updatedScorecard.overs, bpo);
+    const restoredOverIndex = Math.floor(restoredBalls / bpo);
+    const restoredBowlerId = popped
+      ? popped.currentBowlerId
+      : activeCard.bowler_id ||
+        [...updatedInningsDeliveries]
+          .reverse()
+          .find((delivery) => delivery.over_number === restoredOverIndex)?.bowler_id ||
+        '';
+    const restoredOverDeliveries = updatedInningsDeliveries.filter(
+      (delivery) =>
+        delivery.over_number === restoredOverIndex &&
+        delivery.bowler_id === restoredBowlerId
+    );
+    updatedScorecard = {
+      ...updatedScorecard,
+      bowler_id: restoredBowlerId || null,
+      bowler_overs: ballsToOvers(
+        restoredOverDeliveries.filter(
+          (delivery) => delivery.extra_type !== 'wide' && delivery.extra_type !== 'no_ball'
+        ).length,
+        bpo
+      ),
+      bowler_runs: restoredOverDeliveries.reduce(
+        (sum, delivery) => sum + getBowlerRunsConceded(delivery),
+        0
+      ),
+      bowler_wickets: restoredOverDeliveries.filter(isBowlerCreditedWicket).length,
+    };
+
     const wasCompleted = activeMatch.status === 'completed';
+    const inningsHasEnded =
+      (updatedScorecard.current_innings === 1 &&
+        (restoredBalls >= (activeMatch.total_overs || 20) * bpo ||
+          updatedScorecard.wickets >= getMatchMaxWickets(activeMatch))) ||
+      (updatedScorecard.current_innings === 2 && wasCompleted && restoredBalls >= (activeMatch.total_overs || 20) * bpo);
+    const shouldSelectBowler =
+      !restoredBowlerId &&
+      !inningsHasEnded &&
+      activeMatch.status !== 'suspended' &&
+      activeMatch.status !== 'abandoned';
 
     liveStateRef.current = {
       match: wasCompleted
@@ -904,10 +1189,16 @@ export default function ScorerPage() {
       scorecard: updatedScorecard,
       recentBalls: newRecent,
       dismissedIds: updatedDismissed,
+      currentInningsDeliveries: updatedInningsDeliveries,
+      currentBowlerId: restoredBowlerId,
     };
 
     setDismissedIds(updatedDismissed);
     setRecentBalls(newRecent);
+    setCurrentInningsDeliveries(updatedInningsDeliveries);
+    setCurrentBowlerId(restoredBowlerId);
+    setSelectedBowlerId(restoredBowlerId);
+    setShowBowlerModal(shouldSelectBowler);
     setScorecard(updatedScorecard);
     if (wasCompleted) {
       setMatch((prev) =>
@@ -985,6 +1276,7 @@ export default function ScorerPage() {
         non_striker_id: firstBatPlayers[1]?.id,
         non_striker_runs: 0,
         non_striker_balls: 0,
+        bowler_id: null,
         bowler_overs: 0.0,
         bowler_maidens: 0,
         bowler_runs: 0,
@@ -994,9 +1286,21 @@ export default function ScorerPage() {
 
       undoStackRef.current = [];
       setDismissedIds([]);
+      setCurrentInningsDeliveries([]);
+      setCurrentBowlerId('');
+      setSelectedBowlerId('');
+      liveStateRef.current = {
+        ...liveStateRef.current,
+        scorecard: initialScore,
+        recentBalls: [],
+        dismissedIds: [],
+        currentInningsDeliveries: [],
+        currentBowlerId: '',
+      };
       await supabase.from('scorecards').upsert(initialScore);
 
       setScorecard(initialScore);
+      setShowBowlerModal(true);
 
       setStatusFeedback(
         `Match is now LIVE! ${getTossWinnerTeam()?.name} won toss and elected to ${tossDecision}.`
@@ -1295,6 +1599,33 @@ export default function ScorerPage() {
 
     return groups;
   }, [recentBalls, ballsPerOver]);
+
+  const bowlingCardFigures = React.useMemo(() => {
+    const figures = new Map<string, { runs: number; wickets: number; legalBalls: number }>();
+    for (const delivery of currentInningsDeliveries) {
+      if (!delivery.bowler_id) continue;
+      const current = figures.get(delivery.bowler_id) || {
+        runs: 0,
+        wickets: 0,
+        legalBalls: 0,
+      };
+      figures.set(delivery.bowler_id, {
+        runs: current.runs + getBowlerRunsConceded(delivery),
+        wickets: current.wickets + (isBowlerCreditedWicket(delivery) ? 1 : 0),
+        legalBalls:
+          current.legalBalls +
+          (delivery.extra_type === 'wide' || delivery.extra_type === 'no_ball' ? 0 : 1),
+      });
+    }
+    if (currentBowlerId && !figures.has(currentBowlerId)) {
+      figures.set(currentBowlerId, { runs: 0, wickets: 0, legalBalls: 0 });
+    }
+    return Array.from(figures, ([bowlerId, stats]) => ({
+      bowlerId,
+      ...stats,
+      name: currentBowlingPlayers.find((player) => player.id === bowlerId)?.name || 'Bowler',
+    }));
+  }, [currentBowlerId, currentBowlingPlayers, currentInningsDeliveries]);
 
   if (loading) {
     return <div className="text-center py-20 text-slate-500">Loading scoring console...</div>;
@@ -1881,82 +2212,107 @@ export default function ScorerPage() {
         canUndo={recentBalls.length > 0 && !isMatchPaused && !isMatchSuspended}
       />
 
-      {/* Registered Batting Order Reference (Matches Registration Order) */}
-      {(teamAPlayers.length > 0 || teamBPlayers.length > 0) && (() => {
-        const battingPlayers =
-          scorecard?.batting_team_id === teamA?.id ? teamAPlayers : teamBPlayers;
-        const bowlingPlayers =
-          scorecard?.batting_team_id === teamA?.id ? teamBPlayers : teamAPlayers;
-        const currentWkts = scorecard?.wickets ?? 0;
-
-        return (
-          <div className="bg-white border border-blue-100 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
-            <div className="flex items-center justify-between gap-2 border-b border-blue-50 pb-2.5">
-              <h4 className="text-xs font-extrabold uppercase tracking-wider text-blue-950 flex items-center gap-1.5">
-                <Users className="w-4 h-4 text-blue-600" />
-                <span>Registered Batting Order</span>
-              </h4>
-              <span className="text-[11px] text-slate-500 font-medium">
-                {battingTeam?.name || 'Batting'} Lineup
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Currently Batting Team Lineup */}
-              <div className="space-y-1.5">
-                <span className="text-[11px] font-bold text-blue-700 block">
-                  🏏 {battingTeam?.name || 'Batting Team'} (Batting Order)
+      {scorecard && (
+        <section className="grid grid-cols-1 sm:grid-cols-2 bg-white border border-blue-100 rounded-2xl overflow-hidden shadow-sm">
+          <div className="grid grid-cols-2 gap-3 px-4 py-3 border-b sm:border-b-0 sm:border-r border-blue-100">
+            <div className="min-w-0">
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">On Strike</div>
+              <div className="mt-1 flex items-baseline justify-between gap-2">
+                <span className="truncate text-sm font-bold text-slate-800">{activeStriker?.name || 'Batsman'}</span>
+                <span className="whitespace-nowrap text-sm font-black font-mono text-blue-950">
+                  {scorecard.striker_runs} <span className="text-xs font-semibold text-slate-400">({scorecard.striker_balls})</span>
                 </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {battingPlayers.map((p, i) => {
-                    const isOut = i < currentWkts;
-                    const isCrease = !isMatchCompleted && (i === currentWkts || i === currentWkts + 1);
-                    return (
-                      <span
-                        key={p.id}
-                        className={`inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg border font-semibold ${
-                          isCrease
-                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold'
-                            : isOut
-                            ? 'bg-slate-50 border-slate-200 text-slate-400 line-through'
-                            : 'bg-blue-50/50 border-blue-100 text-blue-950'
-                        }`}
-                      >
-                        <span className="font-mono text-[10px] text-blue-600 font-bold">
-                          #{p.jersey_number || i + 1}
-                        </span>
-                        <span>{p.name}</span>
-                        {isCrease && <span className="text-[9px] text-emerald-600 font-black">•</span>}
-                      </span>
-                    );
-                  })}
-                </div>
               </div>
-
-              {/* Bowling Team Lineup */}
-              <div className="space-y-1.5">
-                <span className="text-[11px] font-bold text-slate-600 block">
-                  ⚾ {bowlingTeam?.name || 'Bowling Team'} (Batting Order)
+            </div>
+            <div className="min-w-0">
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">Non-Striker</div>
+              <div className="mt-1 flex items-baseline justify-between gap-2">
+                <span className="truncate text-sm font-bold text-slate-800">{activeNonStriker?.name || 'Batsman'}</span>
+                <span className="whitespace-nowrap text-sm font-black font-mono text-blue-950">
+                  {scorecard.non_striker_runs} <span className="text-xs font-semibold text-slate-400">({scorecard.non_striker_balls})</span>
                 </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {bowlingPlayers.map((p, i) => (
-                    <span
-                      key={p.id}
-                      className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50/70 text-slate-700 font-medium"
-                    >
-                      <span className="font-mono text-[10px] text-slate-500 font-bold">
-                        #{p.jersey_number || i + 1}
-                      </span>
-                      <span>{p.name}</span>
-                    </span>
-                  ))}
-                </div>
               </div>
             </div>
           </div>
-        );
-      })()}
+          <div className="px-4 py-3">
+            <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">Bowler</div>
+            <div className="mt-1 flex items-center justify-between gap-3">
+              <span className="truncate text-sm font-bold text-slate-800">
+                {currentBowlingPlayers.find((player) => player.id === (scorecard.bowler_id || currentBowlerId))?.name || 'Bowler'}
+              </span>
+              <span className="whitespace-nowrap text-sm font-black font-mono text-blue-950">
+                {scorecard.bowler_wickets}/{scorecard.bowler_runs}
+                <span className="ml-1 text-xs font-semibold text-slate-400">({scorecard.bowler_overs.toFixed(1)} ov)</span>
+              </span>
+            </div>
+          </div>
+        </section>
+      )}
+
         </>
+      )}
+
+      {showBowlerModal && scorecard && !isMatchCompleted && !isInnings1Complete && !isMatchSuspended && (
+        <div className="fixed inset-0 z-[70] bg-blue-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white border border-blue-200 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div>
+              <h3 className="text-xl font-extrabold text-blue-950">Select This Over&apos;s Bowler</h3>
+              <p className="text-sm text-slate-600 mt-1">
+                Over {Math.floor(currentBallsBowled / ballsPerOver) + 1} · {bowlingTeam?.name || 'Bowling team'}
+              </p>
+            </div>
+            <p className="text-xs text-blue-800 bg-blue-50 border border-blue-100 rounded-xl p-3">
+              A player can bowl only one over per innings. Runs conceded and credited wickets will be recorded for this bowler.
+            </p>
+            {availableBowlers.length === 0 ? (
+              <div className="space-y-3">
+                <p className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl p-3">
+                  No unused bowlers remain. Add eligible players or reduce the remaining overs to continue.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowBowlerModal(false);
+                    setEditOvers(totalOvers);
+                    setEditBallsPerOver(ballsPerOver);
+                    setEditMaxWickets(maxWickets);
+                    setShowSettingsModal(true);
+                  }}
+                  className="w-full px-4 py-2.5 rounded-xl text-sm font-bold bg-blue-50 text-blue-800 border border-blue-200 hover:bg-blue-100"
+                >
+                  Adjust Match Limits
+                </button>
+              </div>
+            ) : (
+              <label className="block text-xs font-bold text-blue-950 space-y-1.5">
+                <span>Bowler</span>
+                <select
+                  autoFocus
+                  value={selectedBowlerId}
+                  onChange={(event) => setSelectedBowlerId(event.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl border border-blue-200 bg-white text-sm"
+                >
+                  <option value="">Select a player</option>
+                  {availableBowlers.map((player) => (
+                    <option key={player.id} value={player.id}>
+                      {player.name}{player.jersey_number ? ` (#${player.jersey_number})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={handleConfirmBowler}
+                disabled={!availableBowlers.some((player) => player.id === selectedBowlerId)}
+                className="px-5 py-2.5 rounded-xl text-sm font-bold bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Confirm Bowler
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Pause / Rain Delay Modal */}

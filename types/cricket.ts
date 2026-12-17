@@ -61,7 +61,7 @@ export interface Delivery {
   over_number: number;
   ball_number: number;
   batter_id: string;
-  bowler_id: string;
+  bowler_id: string | null;
   non_striker_id: string;
   batter_runs: number;
   extra_runs: number;
@@ -89,7 +89,7 @@ export interface ScorecardSummary {
   non_striker_id?: string;
   non_striker_runs: number;
   non_striker_balls: number;
-  bowler_id?: string;
+  bowler_id?: string | null;
   bowler_overs: number;
   bowler_maidens: number;
   bowler_runs: number;

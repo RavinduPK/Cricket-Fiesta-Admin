@@ -18,7 +18,7 @@ import {
   ChevronUp,
   ChevronDown,
   Copy,
-  Sliders,
+  LockKeyhole,
 } from 'lucide-react';
 import { supabase } from '@/lib/supabaseClient';
 import { encodeMatchRules, getMatchBallsPerOver, getMatchMaxWickets, parseMatchRules } from '@/lib/matchRules';
@@ -39,6 +39,8 @@ export interface GeneratedFixture {
   maxWickets: number;
   ballsPerOver?: number;
   venue: string;
+  id?: string;
+  status?: string;
 }
 
 export default function TournamentScheduleWizardPage() {
@@ -47,6 +49,11 @@ export default function TournamentScheduleWizardPage() {
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [savingGlobalSettings, setSavingGlobalSettings] = useState(false);
+  const [globalSettingsMessage, setGlobalSettingsMessage] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // Form Spec Defaults
@@ -63,10 +70,31 @@ export default function TournamentScheduleWizardPage() {
     return new Date(now.getTime() - tzOffset).toISOString().slice(0, 16);
   });
   const [matchDurationMinutes, setMatchDurationMinutes] = useState<number>(90);
-  const [clearExistingMatches, setClearExistingMatches] = useState<boolean>(true);
 
-  // Manual Fixtures State - Starts with 1 Match
+  const [savedFixtures, setSavedFixtures] = useState<GeneratedFixture[]>([]);
   const [customFixtures, setCustomFixtures] = useState<GeneratedFixture[]>([]);
+
+  const lastSavedMatchNumber = savedFixtures.reduce(
+    (max, fixture) => Math.max(max, fixture.matchNumber),
+    0
+  );
+  const nextMatchNumber =
+    Math.max(
+      lastSavedMatchNumber,
+      ...customFixtures.map((fixture) => fixture.matchNumber),
+      0
+    ) + 1;
+  const displayedMatchCount = savedFixtures.length + customFixtures.length;
+  const getNextMatchDate = () => {
+    const lastFixture = customFixtures[customFixtures.length - 1] ||
+      savedFixtures[savedFixtures.length - 1];
+    if (lastFixture) {
+      return new Date(
+        new Date(lastFixture.matchDate).getTime() + matchDurationMinutes * 60 * 1000
+      ).toISOString();
+    }
+    return startDate ? new Date(startDate).toISOString() : new Date().toISOString();
+  };
 
   // Date conversion helpers
   const toLocalDatetime = (isoStr: string) => {
@@ -91,25 +119,16 @@ export default function TournamentScheduleWizardPage() {
 
   // Add a match manually
   const handleAddCustomMatch = () => {
-    const nextNum = customFixtures.length + 1;
-    let nextDate = new Date();
-    if (customFixtures.length > 0) {
-      const last = new Date(customFixtures[customFixtures.length - 1].matchDate);
-      nextDate = new Date(last.getTime() + matchDurationMinutes * 60 * 1000);
-    } else if (startDate) {
-      nextDate = new Date(startDate);
-    }
-
     const newMatch: GeneratedFixture = {
-      matchNumber: nextNum,
-      stageName: `Match #${nextNum}`,
+      matchNumber: nextMatchNumber,
+      stageName: `Match #${nextMatchNumber}`,
       stageType: 'knockout',
       teamA: teams[0] || null,
       teamB: teams[1] || teams[0] || null,
       placeholderTeamA: '',
       placeholderTeamB: '',
       isDecidedLater: false,
-      matchDate: nextDate.toISOString(),
+      matchDate: getNextMatchDate(),
       totalOvers,
       maxWickets,
       ballsPerOver,
@@ -121,20 +140,11 @@ export default function TournamentScheduleWizardPage() {
 
   // Add a Semi-Final match with TBD qualifiers
   const handleAddSemiFinal = () => {
-    const nextNum = customFixtures.length + 1;
-    const semiCount = customFixtures.filter((m) => m.stageType === 'semi').length;
+    const semiCount = [...savedFixtures, ...customFixtures].filter((m) => m.stageType === 'semi').length;
     const semiNum = semiCount + 1;
 
-    let nextDate = new Date();
-    if (customFixtures.length > 0) {
-      const last = new Date(customFixtures[customFixtures.length - 1].matchDate);
-      nextDate = new Date(last.getTime() + matchDurationMinutes * 60 * 1000);
-    } else if (startDate) {
-      nextDate = new Date(startDate);
-    }
-
     const newSemi: GeneratedFixture = {
-      matchNumber: nextNum,
+      matchNumber: nextMatchNumber,
       stageName: `Semi-Final ${semiNum}`,
       stageType: 'semi',
       teamA: null,
@@ -142,7 +152,7 @@ export default function TournamentScheduleWizardPage() {
       placeholderTeamA: `Winner QF ${semiNum * 2 - 1}`,
       placeholderTeamB: `Winner QF ${semiNum * 2}`,
       isDecidedLater: true,
-      matchDate: nextDate.toISOString(),
+      matchDate: getNextMatchDate(),
       totalOvers,
       maxWickets,
       ballsPerOver,
@@ -154,17 +164,8 @@ export default function TournamentScheduleWizardPage() {
 
   // Add the Grand Final match
   const handleAddFinal = () => {
-    const nextNum = customFixtures.length + 1;
-    let nextDate = new Date();
-    if (customFixtures.length > 0) {
-      const last = new Date(customFixtures[customFixtures.length - 1].matchDate);
-      nextDate = new Date(last.getTime() + matchDurationMinutes * 60 * 1000);
-    } else if (startDate) {
-      nextDate = new Date(startDate);
-    }
-
     const newFinal: GeneratedFixture = {
-      matchNumber: nextNum,
+      matchNumber: nextMatchNumber,
       stageName: '🏆 Grand Final',
       stageType: 'final',
       teamA: null,
@@ -172,7 +173,7 @@ export default function TournamentScheduleWizardPage() {
       placeholderTeamA: 'Winner Semi-Final 1',
       placeholderTeamB: 'Winner Semi-Final 2',
       isDecidedLater: true,
-      matchDate: nextDate.toISOString(),
+      matchDate: getNextMatchDate(),
       totalOvers,
       maxWickets,
       ballsPerOver,
@@ -182,7 +183,7 @@ export default function TournamentScheduleWizardPage() {
     setCustomFixtures((prev) => [...prev, newFinal]);
   };
 
-  // Load existing matches from database to edit fixtures
+  // Load saved matches for display; saved fixtures remain read-only.
   const handleLoadExistingMatches = async (teamsList: Team[] = teams) => {
     setLoading(true);
     setErrorMessage(null);
@@ -195,7 +196,9 @@ export default function TournamentScheduleWizardPage() {
       if (matchErr) throw matchErr;
 
       if (!dbMatches || dbMatches.length === 0) {
-        setErrorMessage('No existing matches found in database to edit.');
+        setSavedFixtures([]);
+        setCustomFixtures([]);
+        setExistingMatchesCount(0);
         setLoading(false);
         return;
       }
@@ -237,6 +240,8 @@ export default function TournamentScheduleWizardPage() {
             : 'knockout';
 
         return {
+          id: m.id,
+          status: m.status,
           matchNumber: m.match_number || idx + 1,
           stageName,
           stageType,
@@ -253,8 +258,16 @@ export default function TournamentScheduleWizardPage() {
         };
       });
 
-      setCustomFixtures(loadedFixtures);
-      setClearExistingMatches(true);
+      setSavedFixtures(loadedFixtures);
+      setCustomFixtures([]);
+      setExistingMatchesCount(dbMatches.length);
+      setTotalOvers(dbMatches[0].total_overs || 10);
+      setBallsPerOver(getMatchBallsPerOver(dbMatches[0]));
+      setMaxWickets(getMatchMaxWickets(dbMatches[0]));
+      setVenue(dbMatches[0].venue || 'University Grounds, Kelaniya');
+      if (dbMatches[0].match_date) {
+        setStartDate(toLocalDatetime(dbMatches[0].match_date));
+      }
     } catch (err: any) {
       console.error(err);
       setErrorMessage(err.message || 'Failed to load existing matches.');
@@ -274,7 +287,10 @@ export default function TournamentScheduleWizardPage() {
   const handleDeleteCustomMatch = (index: number) => {
     setCustomFixtures((prev) => {
       const filtered = prev.filter((_, i) => i !== index);
-      return filtered.map((m, i) => ({ ...m, matchNumber: i + 1 }));
+      return filtered.map((m, i) => ({
+        ...m,
+        matchNumber: lastSavedMatchNumber + i + 1,
+      }));
     });
   };
 
@@ -292,7 +308,10 @@ export default function TournamentScheduleWizardPage() {
       const temp = copy[index];
       copy[index] = copy[targetIndex];
       copy[targetIndex] = temp;
-      return copy.map((m, i) => ({ ...m, matchNumber: i + 1 }));
+      return copy.map((m, i) => ({
+        ...m,
+        matchNumber: lastSavedMatchNumber + i + 1,
+      }));
     });
   };
 
@@ -307,10 +326,14 @@ export default function TournamentScheduleWizardPage() {
 
       copy.splice(index + 1, 0, {
         ...target,
+        matchNumber: lastSavedMatchNumber + copy.length + 1,
         matchDate: nextDate,
         stageName: `${target.stageName} (Copy)`,
       });
-      return copy.map((m, i) => ({ ...m, matchNumber: i + 1 }));
+      return copy.map((m, i) => ({
+        ...m,
+        matchNumber: lastSavedMatchNumber + i + 1,
+      }));
     });
   };
 
@@ -345,6 +368,7 @@ export default function TournamentScheduleWizardPage() {
       } else {
         setTeams(currentTeams);
       }
+      if (matchCountRes.error) throw matchCountRes.error;
 
       if (matchCountRes.count !== null && matchCountRes.count !== undefined) {
         setExistingMatchesCount(matchCountRes.count);
@@ -360,16 +384,12 @@ export default function TournamentScheduleWizardPage() {
       }
       setMaxWickets(autoWickets);
 
-      // Check if URL specified ?mode=edit to load existing fixtures
-      if (typeof window !== 'undefined') {
-        const params = new URLSearchParams(window.location.search);
-        if (params.get('mode') === 'edit' && matchCountRes.count && matchCountRes.count > 0) {
-          handleLoadExistingMatches(currentTeams);
-          return;
-        }
+      if (matchCountRes.count && matchCountRes.count > 0) {
+        await handleLoadExistingMatches(currentTeams);
+        return;
       }
 
-      // Default: Start with EXACTLY 1 Match as requested by the user
+      setSavedFixtures([]);
       setCustomFixtures([
         {
           matchNumber: 1,
@@ -398,12 +418,123 @@ export default function TournamentScheduleWizardPage() {
     fetchTeams();
   }, []);
 
+  const handleSaveSettingsToAllMatches = async () => {
+    setGlobalSettingsMessage(null);
+    if (totalOvers < 1 || totalOvers > 50 || maxWickets < 1 || maxWickets > 15) {
+      setGlobalSettingsMessage({
+        type: 'error',
+        text: 'Overs must be 1–50 and max wickets must be 1–15.',
+      });
+      return;
+    }
+
+    setSavingGlobalSettings(true);
+    try {
+      const { data: savedMatches, error: loadError } = await supabase
+        .from('matches')
+        .select('id, status_note');
+      if (loadError) throw loadError;
+      if (!savedMatches?.length) {
+        setGlobalSettingsMessage({
+          type: 'error',
+          text: 'There are no saved matches to update.',
+        });
+        return;
+      }
+
+      const updateResults = await Promise.all(
+        savedMatches.map(async (match) => {
+          const updatePayload = {
+            total_overs: totalOvers,
+            max_wickets: maxWickets,
+            balls_per_over: ballsPerOver,
+            venue: venue.trim(),
+            status_note: encodeMatchRules(match.status_note, {
+              ballsPerOver,
+              maxWickets,
+            }),
+          };
+          const fallbackPayload: Partial<typeof updatePayload> = { ...updatePayload };
+          while (true) {
+            const { error } = await supabase
+              .from('matches')
+              .update(fallbackPayload)
+              .eq('id', match.id);
+            if (!error) return null;
+
+            const errorText = error.message.toLowerCase();
+            let removedOptionalColumn = false;
+            if (errorText.includes('balls_per_over')) {
+              delete fallbackPayload.balls_per_over;
+              removedOptionalColumn = true;
+            }
+            if (errorText.includes('max_wickets')) {
+              delete fallbackPayload.max_wickets;
+              removedOptionalColumn = true;
+            }
+            if (!removedOptionalColumn) return error;
+          }
+        })
+      );
+      const failedUpdates = updateResults.filter((error) => error !== null);
+      if (failedUpdates.length > 0) {
+        setGlobalSettingsMessage({
+          type: 'error',
+          text: `Settings were saved for ${savedMatches.length - failedUpdates.length} of ${savedMatches.length} matches. ${failedUpdates[0]?.message || 'Some updates failed.'}`,
+        });
+        return;
+      }
+
+      setCustomFixtures((fixtures) =>
+        fixtures.map((fixture) => ({
+          ...fixture,
+          totalOvers,
+          maxWickets,
+          ballsPerOver,
+          venue: venue.trim(),
+        }))
+      );
+      setSavedFixtures((fixtures) =>
+        fixtures.map((fixture) => ({
+          ...fixture,
+          totalOvers,
+          maxWickets,
+          ballsPerOver,
+          venue: venue.trim(),
+        }))
+      );
+      setGlobalSettingsMessage({
+        type: 'success',
+        text: `Settings saved for all ${savedMatches.length} matches. Match dates, scores, and statuses were left unchanged.`,
+      });
+    } catch (error) {
+      console.error('Error saving settings to all matches:', error);
+      setGlobalSettingsMessage({
+        type: 'error',
+        text: error instanceof Error ? error.message : 'Failed to save settings to matches.',
+      });
+    } finally {
+      setSavingGlobalSettings(false);
+    }
+  };
+
   // Save to Database
   const handleSaveFixturesToDatabase = async () => {
     const activeFixtures = customFixtures;
 
     if (activeFixtures.length === 0) {
-      setErrorMessage('No matches in schedule. Please click "+ Add Match", "+ Semi-Final", or "+ Grand Final".');
+      setErrorMessage('Add a new match before saving. Existing saved fixtures are locked and will not be changed.');
+      return;
+    }
+    if (
+      activeFixtures.some(
+        (fixture) =>
+          fixture.teamA &&
+          fixture.teamB &&
+          fixture.teamA.id === fixture.teamB.id
+      )
+    ) {
+      setErrorMessage('Team A and Team B must be different teams for every match.');
       return;
     }
 
@@ -412,20 +543,6 @@ export default function TournamentScheduleWizardPage() {
     setSaveSuccess(false);
 
     try {
-      if (clearExistingMatches) {
-        await supabase.from('deliveries').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-        await supabase.from('scorecards').delete().neq('match_id', '00000000-0000-0000-0000-000000000000');
-        await supabase.from('innings').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-        const { error: delMatchErr } = await supabase
-          .from('matches')
-          .delete()
-          .neq('id', '00000000-0000-0000-0000-000000000000');
-
-        if (delMatchErr) {
-          console.warn('Old matches clear notice:', delMatchErr);
-        }
-      }
-
       const rowsToInsert = activeFixtures.map((f, idx) => {
         const baseNote = f.isDecidedLater
           ? `${f.stageName} • [TBD: ${f.placeholderTeamA || 'TBD'} vs ${f.placeholderTeamB || 'TBD'}]`
@@ -448,8 +565,12 @@ export default function TournamentScheduleWizardPage() {
       });
 
       try {
-        const fixtureNotes: Record<number, string> = {};
-        const fixtureBpo: Record<number, number> = {};
+        const fixtureNotes = JSON.parse(
+          localStorage.getItem('cricket_fiesta_fixture_notes') || '{}'
+        ) as Record<number, string>;
+        const fixtureBpo = JSON.parse(
+          localStorage.getItem('cricket_fiesta_balls_per_over') || '{}'
+        ) as Record<number, number>;
         activeFixtures.forEach((f, idx) => {
           const num = f.matchNumber || idx + 1;
           const note = f.isDecidedLater
@@ -528,19 +649,16 @@ export default function TournamentScheduleWizardPage() {
         </div>
 
         <div className="flex items-center gap-2">
-          {existingMatchesCount > 0 && (
-            <button
-              type="button"
-              onClick={() => handleLoadExistingMatches()}
-              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-bold text-xs rounded-xl transition flex items-center gap-1.5"
-              title="Load saved matches from database"
-            >
-              <Sliders className="w-3.5 h-3.5 text-slate-600" />
-              <span>Load Saved Fixtures ({existingMatchesCount})</span>
-            </button>
-          )}
           <button
-            onClick={fetchTeams}
+            onClick={() => {
+              if (
+                customFixtures.length > 0 &&
+                !window.confirm('Refreshing will discard unsaved new matches. Continue?')
+              ) {
+                return;
+              }
+              fetchTeams();
+            }}
             disabled={loading}
             className="p-2 text-blue-700 hover:bg-blue-50 bg-white border border-blue-200 rounded-xl shadow-xs transition"
             title="Refresh Teams"
@@ -564,8 +682,8 @@ export default function TournamentScheduleWizardPage() {
         <div className="p-3.5 bg-emerald-50 border border-emerald-300 rounded-xl text-emerald-900 flex items-center gap-2.5 shadow-xs">
           <CheckCircle2 className="w-5 h-5 text-emerald-600 flex-shrink-0" />
           <div>
-            <h4 className="font-bold text-xs sm:text-sm">✓ Tournament Matches Scheduled Successfully!</h4>
-            <p className="text-xs text-emerald-700 mt-0.5">Redirecting to matches console...</p>
+            <h4 className="font-bold text-xs sm:text-sm">✓ New Matches Added Successfully!</h4>
+            <p className="text-xs text-emerald-700 mt-0.5">New fixtures added. Redirecting to matches console...</p>
           </div>
         </div>
       )}
@@ -578,7 +696,7 @@ export default function TournamentScheduleWizardPage() {
               Match Settings
             </span>
             <span className="text-xs font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full">
-              {customFixtures.length} {customFixtures.length === 1 ? 'Match' : 'Matches'}
+              {displayedMatchCount} {displayedMatchCount === 1 ? 'Match' : 'Matches'}
             </span>
           </div>
 
@@ -597,12 +715,12 @@ export default function TournamentScheduleWizardPage() {
               <button
                 type="button"
                 onClick={() => {
-                  if (window.confirm('Reset to 1 match?')) {
+                  if (window.confirm('Keep only one new match? Saved fixtures will not be changed.')) {
                     setCustomFixtures((prev) => prev.slice(0, 1));
                   }
                 }}
                 className="p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition"
-                title="Reset to 1 match"
+                title="Keep one new match"
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
@@ -623,6 +741,7 @@ export default function TournamentScheduleWizardPage() {
               value={totalOvers}
               onChange={(e) => {
                 const val = Number(e.target.value) || 10;
+                setGlobalSettingsMessage(null);
                 setTotalOvers(val);
                 setCustomFixtures((prev) => prev.map((m) => ({ ...m, totalOvers: val })));
               }}
@@ -638,6 +757,7 @@ export default function TournamentScheduleWizardPage() {
               value={ballsPerOver}
               onChange={(e) => {
                 const val = Number(e.target.value);
+                setGlobalSettingsMessage(null);
                 setBallsPerOver(val);
                 setCustomFixtures((prev) => prev.map((m) => ({ ...m, ballsPerOver: val })));
               }}
@@ -688,6 +808,7 @@ export default function TournamentScheduleWizardPage() {
                 type="text"
                 value={venue}
                 onChange={(e) => {
+                  setGlobalSettingsMessage(null);
                   setVenue(e.target.value);
                   setCustomFixtures((prev) => prev.map((m) => ({ ...m, venue: e.target.value })));
                 }}
@@ -718,20 +839,84 @@ export default function TournamentScheduleWizardPage() {
             />
           </div>
 
-          <label className="flex items-center gap-2 text-slate-600 cursor-pointer font-medium text-[11px]">
-            <input
-              type="checkbox"
-              checked={clearExistingMatches}
-              onChange={(e) => setClearExistingMatches(e.target.checked)}
-              className="rounded text-blue-600 focus:ring-blue-500"
-            />
-            <span>Replace previous fixtures in database</span>
-          </label>
+          <span className="text-[11px] font-medium text-emerald-700">
+            Saved fixtures are locked; only new matches will be added.
+          </span>
+        </div>
+
+        <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <p className="text-[11px] text-slate-500">
+              Applies overs, balls per over, wicket limit, and venue to all saved matches. Existing dates, scores, and statuses are preserved.
+            </p>
+            {globalSettingsMessage && (
+              <p
+                role={globalSettingsMessage.type === 'error' ? 'alert' : 'status'}
+                className={`text-xs font-semibold ${
+                  globalSettingsMessage.type === 'error' ? 'text-red-700' : 'text-emerald-700'
+                }`}
+              >
+                {globalSettingsMessage.text}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={handleSaveSettingsToAllMatches}
+            disabled={savingGlobalSettings || existingMatchesCount === 0}
+            className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white font-bold text-xs rounded-xl transition flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {savingGlobalSettings ? (
+              <>
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                Saving Settings...
+              </>
+            ) : (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Save Settings to All Matches
+              </>
+            )}
+          </button>
         </div>
       </div>
 
       {/* List of Matches */}
       <div className="space-y-3.5">
+        {savedFixtures.map((fix, idx) => {
+          const teamAName = fix.teamA?.name || fix.placeholderTeamA || 'TBD';
+          const teamBName = fix.teamB?.name || fix.placeholderTeamB || 'TBD';
+          return (
+            <div
+              key={fix.id || `saved-fixture-${fix.matchNumber}-${idx}`}
+              className="rounded-2xl border border-slate-200 bg-slate-50 p-4 shadow-xs"
+            >
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <LockKeyhole className="h-4 w-4 flex-shrink-0 text-slate-400" />
+                  <span className="rounded-lg bg-slate-200 px-2.5 py-1 font-mono text-xs font-black text-slate-700">
+                    Match #{fix.matchNumber}
+                  </span>
+                  <span className="truncate text-sm font-bold text-slate-800">{fix.stageName}</span>
+                  <span className="rounded-full border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-bold uppercase text-slate-500">
+                    {fix.status || 'saved'} · Locked
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+                  <span>{new Date(fix.matchDate).toLocaleString()}</span>
+                  <span>{fix.totalOvers} ov · {fix.ballsPerOver || 6} balls/ov · {fix.maxWickets} wkts</span>
+                  <span>{fix.venue}</span>
+                </div>
+              </div>
+              <div className="mt-3 flex items-center justify-center gap-4 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-700">
+                <span className="min-w-0 truncate text-right">{teamAName}</span>
+                <span className="flex-shrink-0 text-[10px] font-black uppercase tracking-wider text-slate-400">vs</span>
+                <span className="min-w-0 truncate">{teamBName}</span>
+              </div>
+            </div>
+          );
+        })}
+
         {customFixtures.map((fix, idx) => {
           const isTeamATbd = !fix.teamA || !!fix.placeholderTeamA;
           const isTeamBTbd = !fix.teamB || !!fix.placeholderTeamB;
@@ -831,7 +1016,7 @@ export default function TournamentScheduleWizardPage() {
                   >
                     <Copy className="w-3.5 h-3.5" />
                   </button>
-                  {customFixtures.length > 1 && (
+                  {(customFixtures.length > 1 || savedFixtures.length > 0) && (
                     <button
                       type="button"
                       onClick={() => handleDeleteCustomMatch(idx)}
@@ -900,7 +1085,11 @@ export default function TournamentScheduleWizardPage() {
                     >
                       <option value="">-- Choose Team A --</option>
                       {teams.map((t) => (
-                        <option key={t.id} value={t.id}>
+                        <option
+                          key={t.id}
+                          value={t.id}
+                          disabled={!isTeamBTbd && t.id === fix.teamB?.id}
+                        >
                           {t.name} ({t.short_name}) {t.academic_year ? `• ${t.academic_year}` : ''}
                         </option>
                       ))}
@@ -972,7 +1161,11 @@ export default function TournamentScheduleWizardPage() {
                     >
                       <option value="">-- Choose Team B --</option>
                       {teams.map((t) => (
-                        <option key={t.id} value={t.id}>
+                        <option
+                          key={t.id}
+                          value={t.id}
+                          disabled={!isTeamATbd && t.id === fix.teamA?.id}
+                        >
                           {t.name} ({t.short_name}) {t.academic_year ? `• ${t.academic_year}` : ''}
                         </option>
                       ))}
@@ -1052,7 +1245,9 @@ export default function TournamentScheduleWizardPage() {
             ) : (
               <>
                 <CheckCircle2 className="w-4 h-4 text-green-300" />
-                <span>Confirm &amp; Schedule {customFixtures.length} Matches</span>
+                <span>
+                  Add {customFixtures.length} New Match{customFixtures.length === 1 ? '' : 'es'}
+                </span>
               </>
             )}
           </button>

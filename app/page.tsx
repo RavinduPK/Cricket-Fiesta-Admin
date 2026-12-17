@@ -20,7 +20,7 @@ export default function AdminDashboardPage() {
 
           <div className="flex flex-wrap gap-3 mt-6">
             <Link
-              href="/matches/new"
+              href="/matches/schedule"
               className="inline-flex items-center gap-2 px-5 py-2.5 bg-white hover:bg-blue-50 text-blue-700 font-bold rounded-xl shadow transition"
             >
               <PlusCircle className="w-5 h-5" />
