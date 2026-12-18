@@ -16,6 +16,7 @@ import {
   Copy,
   Check,
   FileCode,
+  Calendar,
 } from 'lucide-react';
 import { supabase } from '@/lib/supabaseClient';
 import { RegistrationSettings } from '@/types/cricket';
@@ -35,6 +36,15 @@ const PLAYER_COUNT_OPTIONS = [
   { count: 15, label: '15 Players (Full Tournament Squad)' },
   { count: 16, label: '16 Players (Full Squad + Extra)' },
 ];
+
+function toLocalDateTimeInput(value: string | null | undefined): string {
+  if (!value) return '';
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
+    .toISOString()
+    .slice(0, 16);
+}
 
 function getErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error) return error.message;
@@ -110,6 +120,7 @@ export default function AdminRegistrationSettingsPage() {
   // Settings State
   const [isOpen, setIsOpen] = useState<boolean>(true);
   const [requiredPlayerCount, setRequiredPlayerCount] = useState<number>(11);
+  const [matchDay, setMatchDay] = useState('');
   const [closeMessage, setCloseMessage] = useState<string>(
     'Team registration for Cricket Fiesta 27 is currently closed by the tournament administrators.'
   );
@@ -144,6 +155,7 @@ export default function AdminRegistrationSettingsPage() {
           const lData = await localRes.json();
           if (typeof lData.is_open === 'boolean') setIsOpen(lData.is_open);
           if (lData.required_player_count) setRequiredPlayerCount(lData.required_player_count);
+          if ('match_day' in lData) setMatchDay(toLocalDateTimeInput(lData.match_day));
           if (lData.close_message) setCloseMessage(lData.close_message);
         }
       } catch (err) {
@@ -173,6 +185,7 @@ export default function AdminRegistrationSettingsPage() {
       } else if (data) {
         setIsOpen(data.is_open ?? true);
         setRequiredPlayerCount(data.required_player_count ?? 11);
+        if ('match_day' in data) setMatchDay(toLocalDateTimeInput(data.match_day));
         if (data.close_message) {
           setCloseMessage(data.close_message);
         }
@@ -191,6 +204,12 @@ export default function AdminRegistrationSettingsPage() {
   // Save Settings
   const handleSaveSettings = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (matchDay && !Number.isFinite(new Date(matchDay).getTime())) {
+      setSaveSuccess(false);
+      setDbError('Choose a valid Match Day date and time.');
+      return;
+    }
+
     setSaving(true);
     setSaveSuccess(false);
     setSaveSuccessMessage('');
@@ -201,6 +220,7 @@ export default function AdminRegistrationSettingsPage() {
       is_open: isOpen,
       required_player_count: requiredPlayerCount,
       close_message: closeMessage.trim(),
+      match_day: matchDay ? new Date(matchDay).toISOString() : null,
       updated_at: new Date().toISOString(),
     };
 
@@ -241,6 +261,22 @@ export default function AdminRegistrationSettingsPage() {
               setShowSqlModal(true);
               return;
             }
+          } else if (
+            error.code === '42703' ||
+            error.message.toLowerCase().includes('match_day')
+          ) {
+            if (localUpdated) {
+              registrationSaved = true;
+              registrationWarning =
+                'Match Day was saved locally, but the Supabase match_day column is missing. Run the SQL migration below for cloud sync.';
+              setShowSqlModal(true);
+            } else {
+              setDbError(
+                'The match_day column is missing from registration_settings. Please run the SQL migration below.'
+              );
+              setShowSqlModal(true);
+              return;
+            }
           } else {
             throw error;
           }
@@ -251,7 +287,7 @@ export default function AdminRegistrationSettingsPage() {
         if (localUpdated) {
           registrationSaved = true;
           registrationWarning =
-            'Settings saved to the Registration Portal, but Supabase registration settings could not be updated.';
+            'Settings saved to the Registration Portal, but Supabase registration settings could not be updated. Check that the Match Day database column exists.';
           console.error('Failed to sync registration settings to Supabase:', err);
         } else {
           console.error('Failed to save settings:', err);
@@ -264,11 +300,14 @@ export default function AdminRegistrationSettingsPage() {
 
       try {
         const updatedMatches = await syncMatchWicketLimits(requiredPlayerCount);
+        const matchDayMessage = matchDay
+          ? 'Match Day countdown saved.'
+          : 'Match Day countdown cleared.';
         setSaveSuccess(true);
         setSaveSuccessMessage(
           updatedMatches > 0
-            ? `Registration settings saved. Max wickets set to ${requiredPlayerCount} for all ${updatedMatches} matches.`
-            : 'Registration settings saved. New fixtures will use the selected squad size as max wickets.'
+            ? `Registration settings saved. ${matchDayMessage} Max wickets set to ${requiredPlayerCount} for all ${updatedMatches} matches.`
+            : `Registration settings saved. ${matchDayMessage} New fixtures will use the selected squad size as max wickets.`
         );
         setTimeout(() => {
           setSaveSuccess(false);
@@ -278,7 +317,9 @@ export default function AdminRegistrationSettingsPage() {
       } catch (err) {
         console.error('Failed to sync squad size to match settings:', err);
         setSaveSuccess(true);
-        setSaveSuccessMessage('Registration settings were saved, but match wicket limits were not fully synced.');
+        setSaveSuccessMessage(
+          `Registration settings and Match Day countdown were saved, but match wicket limits were not fully synced.`
+        );
         setTimeout(() => {
           setSaveSuccess(false);
           setSaveSuccessMessage('');
@@ -306,8 +347,11 @@ CREATE TABLE IF NOT EXISTS registration_settings (
     is_open BOOLEAN DEFAULT TRUE,
     required_player_count INT DEFAULT 11,
     close_message TEXT DEFAULT 'Team registration for Cricket Fiesta 27 is currently closed by the tournament administrators.',
+    match_day TIMESTAMPTZ,
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE registration_settings ADD COLUMN IF NOT EXISTS match_day TIMESTAMPTZ;
 
 INSERT INTO registration_settings (id, is_open, required_player_count, close_message)
 VALUES ('default', true, 11, 'Team registration for Cricket Fiesta 27 is currently closed by the tournament administrators.')
@@ -537,7 +581,31 @@ END $$;`;
           )}
         </div>
 
-        {/* Card 2: Required Players per Team (Dropdown Rule) */}
+        {/* Card 2: Match Day Countdown */}
+        <div className="bg-white border border-blue-100 rounded-3xl p-6 sm:p-7 shadow-sm space-y-4">
+          <div className="pb-4 border-b border-blue-100">
+            <h2 className="text-lg font-extrabold text-blue-950 flex items-center gap-2">
+              <Calendar className="w-5 h-5 text-blue-600" />
+              <span>Match Day</span>
+            </h2>
+            <p className="text-xs text-slate-500 mt-1">
+              Set and save the match date and time to show a countdown on the Registration form, before and after teams register.
+            </p>
+          </div>
+          <label className="block space-y-1.5 sm:max-w-md">
+            <span className="text-xs font-bold text-blue-950 uppercase tracking-wider">
+              Match date and time
+            </span>
+            <input
+              type="datetime-local"
+              value={matchDay}
+              onChange={(event) => setMatchDay(event.target.value)}
+              className="w-full rounded-xl border-2 border-blue-200 bg-blue-50/50 px-4 py-3 text-sm font-bold text-blue-900 shadow-sm transition focus:border-blue-600 focus:bg-white focus:outline-none"
+            />
+          </label>
+        </div>
+
+        {/* Card 3: Required Players per Team (Dropdown Rule) */}
         <div className="bg-white border border-blue-100 rounded-3xl p-6 sm:p-7 shadow-sm space-y-5">
           <div className="pb-5 border-b border-blue-100">
             <h2 className="text-lg font-extrabold text-blue-950 flex items-center gap-2">

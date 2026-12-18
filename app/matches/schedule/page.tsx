@@ -49,6 +49,10 @@ export default function TournamentScheduleWizardPage() {
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [showDeleteUpcomingConfirm, setShowDeleteUpcomingConfirm] = useState(false);
+  const [deletingUpcomingMatches, setDeletingUpcomingMatches] = useState(false);
+  const [deleteUpcomingError, setDeleteUpcomingError] = useState<string | null>(null);
+  const [deleteUpcomingNotice, setDeleteUpcomingNotice] = useState<string | null>(null);
   const [savingGlobalSettings, setSavingGlobalSettings] = useState(false);
   const [globalSettingsMessage, setGlobalSettingsMessage] = useState<{
     type: 'success' | 'error';
@@ -60,7 +64,6 @@ export default function TournamentScheduleWizardPage() {
   const [totalOvers, setTotalOvers] = useState<number>(10);
   const [ballsPerOver, setBallsPerOver] = useState<number>(6);
   const [maxWickets, setMaxWickets] = useState<number>(10);
-  const [existingMatchesCount, setExistingMatchesCount] = useState<number>(0);
   const [venue, setVenue] = useState<string>('University Grounds, Kelaniya');
   const [startDate, setStartDate] = useState<string>(() => {
     const now = new Date();
@@ -85,6 +88,9 @@ export default function TournamentScheduleWizardPage() {
       0
     ) + 1;
   const displayedMatchCount = savedFixtures.length + customFixtures.length;
+  const upcomingFixtureCount = savedFixtures.filter(
+    (fixture) => fixture.status === 'upcoming'
+  ).length;
   const getNextMatchDate = () => {
     const lastFixture = customFixtures[customFixtures.length - 1] ||
       savedFixtures[savedFixtures.length - 1];
@@ -198,7 +204,6 @@ export default function TournamentScheduleWizardPage() {
       if (!dbMatches || dbMatches.length === 0) {
         setSavedFixtures([]);
         setCustomFixtures([]);
-        setExistingMatchesCount(0);
         setLoading(false);
         return;
       }
@@ -260,12 +265,16 @@ export default function TournamentScheduleWizardPage() {
 
       setSavedFixtures(loadedFixtures);
       setCustomFixtures([]);
-      setExistingMatchesCount(dbMatches.length);
       setTotalOvers(dbMatches[0].total_overs || 10);
       setBallsPerOver(getMatchBallsPerOver(dbMatches[0]));
       setMaxWickets(getMatchMaxWickets(dbMatches[0]));
       setVenue(dbMatches[0].venue || 'University Grounds, Kelaniya');
-      if (dbMatches[0].match_date) {
+      const firstUpcomingMatch = dbMatches.find(
+        (match: any) => match.status === 'upcoming' && match.match_date
+      );
+      if (firstUpcomingMatch?.match_date) {
+        setStartDate(toLocalDatetime(firstUpcomingMatch.match_date));
+      } else if (dbMatches[0].match_date) {
         setStartDate(toLocalDatetime(dbMatches[0].match_date));
       }
     } catch (err: any) {
@@ -292,6 +301,38 @@ export default function TournamentScheduleWizardPage() {
         matchNumber: lastSavedMatchNumber + i + 1,
       }));
     });
+  };
+
+  const handleDeleteAllUpcomingMatches = async () => {
+    setDeletingUpcomingMatches(true);
+    setDeleteUpcomingError(null);
+    setDeleteUpcomingNotice(null);
+
+    try {
+      const { data, error } = await supabase
+        .from('matches')
+        .delete()
+        .eq('status', 'upcoming')
+        .select('id');
+
+      if (error) throw error;
+
+      const deletedIds = new Set((data || []).map((match) => match.id));
+      setSavedFixtures((previous) =>
+        previous.filter((fixture) => !fixture.id || !deletedIds.has(fixture.id))
+      );
+      setShowDeleteUpcomingConfirm(false);
+      setDeleteUpcomingNotice(
+        `Deleted ${deletedIds.size} upcoming fixture${deletedIds.size === 1 ? '' : 's'} with all related innings, scorecards, and ball-by-ball data. Live, paused, and completed matches were kept.`
+      );
+    } catch (error) {
+      console.error('Failed to delete upcoming matches:', error);
+      setDeleteUpcomingError(
+        error instanceof Error ? error.message : 'Failed to delete upcoming matches.'
+      );
+    } finally {
+      setDeletingUpcomingMatches(false);
+    }
   };
 
   // Move match up or down
@@ -370,10 +411,6 @@ export default function TournamentScheduleWizardPage() {
       }
       if (matchCountRes.error) throw matchCountRes.error;
 
-      if (matchCountRes.count !== null && matchCountRes.count !== undefined) {
-        setExistingMatchesCount(matchCountRes.count);
-      }
-
       // Auto-set max wickets from registration squad size
       let autoWickets = 10;
       if (settingsRes.data?.required_player_count) {
@@ -427,12 +464,21 @@ export default function TournamentScheduleWizardPage() {
       });
       return;
     }
+    const firstMatchTimestamp = new Date(startDate).getTime();
+    if (!Number.isFinite(firstMatchTimestamp)) {
+      setGlobalSettingsMessage({
+        type: 'error',
+        text: 'Enter a valid first match date and time before saving.',
+      });
+      return;
+    }
 
     setSavingGlobalSettings(true);
     try {
       const { data: savedMatches, error: loadError } = await supabase
         .from('matches')
-        .select('id, status_note');
+        .select('id, status_note, status, match_number')
+        .order('match_number', { ascending: true });
       if (loadError) throw loadError;
       if (!savedMatches?.length) {
         setGlobalSettingsMessage({
@@ -441,6 +487,23 @@ export default function TournamentScheduleWizardPage() {
         });
         return;
       }
+
+      const upcomingMatches = savedMatches
+        .filter((match) => match.status === 'upcoming')
+        .sort(
+          (a, b) =>
+            (a.match_number ?? Number.MAX_SAFE_INTEGER) -
+            (b.match_number ?? Number.MAX_SAFE_INTEGER)
+        );
+      const kickoffTimesByMatchId = new Map<string, string>();
+      upcomingMatches.forEach((match, index) => {
+        kickoffTimesByMatchId.set(
+          match.id,
+          new Date(
+            firstMatchTimestamp + index * matchDurationMinutes * 60 * 1000
+          ).toISOString()
+        );
+      });
 
       const updateResults = await Promise.all(
         savedMatches.map(async (match) => {
@@ -453,6 +516,9 @@ export default function TournamentScheduleWizardPage() {
               ballsPerOver,
               maxWickets,
             }),
+            ...(kickoffTimesByMatchId.has(match.id)
+              ? { match_date: kickoffTimesByMatchId.get(match.id) }
+              : {}),
           };
           const fallbackPayload: Partial<typeof updatePayload> = { ...updatePayload };
           while (true) {
@@ -501,11 +567,14 @@ export default function TournamentScheduleWizardPage() {
           maxWickets,
           ballsPerOver,
           venue: venue.trim(),
+          matchDate: fixture.id
+            ? kickoffTimesByMatchId.get(fixture.id) || fixture.matchDate
+            : fixture.matchDate,
         }))
       );
       setGlobalSettingsMessage({
         type: 'success',
-        text: `Settings saved for all ${savedMatches.length} matches. Match dates, scores, and statuses were left unchanged.`,
+        text: `Settings saved for all ${savedMatches.length} matches. Kickoff times for ${upcomingMatches.length} upcoming matches were scheduled sequentially from the selected first-match time. Scores and statuses were left unchanged.`,
       });
     } catch (error) {
       console.error('Error saving settings to all matches:', error);
@@ -646,9 +715,25 @@ export default function TournamentScheduleWizardPage() {
             <GitBranch className="w-6 h-6 text-blue-600" />
             <span>Schedule Fixtures</span>
           </h1>
+          <p className="mt-1 text-xs text-slate-500">
+            Set each kickoff time to drive the User dashboard and registration countdowns.
+          </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setDeleteUpcomingError(null);
+              setShowDeleteUpcomingConfirm(true);
+            }}
+            disabled={loading || deletingUpcomingMatches || upcomingFixtureCount === 0}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 shadow-xs transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
+            title={`Delete all upcoming fixtures (${upcomingFixtureCount}); live, paused, and completed matches are preserved`}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>Delete Fixtures ({upcomingFixtureCount})</span>
+          </button>
           <button
             onClick={() => {
               if (
@@ -675,6 +760,18 @@ export default function TournamentScheduleWizardPage() {
             <h4 className="font-bold">Error</h4>
             <p className="text-xs mt-0.5">{errorMessage}</p>
           </div>
+        </div>
+      )}
+
+      {deleteUpcomingNotice && (
+        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-800">
+          {deleteUpcomingNotice}
+        </div>
+      )}
+
+      {deleteUpcomingError && !showDeleteUpcomingConfirm && (
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">
+          {deleteUpcomingError}
         </div>
       )}
 
@@ -847,7 +944,7 @@ export default function TournamentScheduleWizardPage() {
         <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="space-y-1">
             <p className="text-[11px] text-slate-500">
-              Applies overs, balls per over, wicket limit, and venue to all saved matches. Existing dates, scores, and statuses are preserved.
+              Saves match settings for all saved matches. Upcoming kickoff times are rescheduled from the First Match time using the selected duration; live, paused, and completed match times are preserved.
             </p>
             {globalSettingsMessage && (
               <p
@@ -863,7 +960,7 @@ export default function TournamentScheduleWizardPage() {
           <button
             type="button"
             onClick={handleSaveSettingsToAllMatches}
-            disabled={savingGlobalSettings || existingMatchesCount === 0}
+            disabled={savingGlobalSettings}
             className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white font-bold text-xs rounded-xl transition flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {savingGlobalSettings ? (
@@ -1194,6 +1291,8 @@ export default function TournamentScheduleWizardPage() {
                     onChange={(e) =>
                       handleUpdateCustomMatch(idx, { matchDate: fromLocalDatetime(e.target.value) })
                     }
+                    aria-label={`Match ${fix.matchNumber} kickoff time`}
+                    title="This kickoff time drives the User dashboard and registration countdowns."
                     className="px-2.5 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 rounded-lg text-center"
                   />
                 </div>
@@ -1253,6 +1352,64 @@ export default function TournamentScheduleWizardPage() {
           </button>
         </div>
       </div>
+
+      {showDeleteUpcomingConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-blue-950/60 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-upcoming-fixtures-title"
+            className="w-full max-w-md space-y-4 rounded-2xl border border-red-200 bg-white p-6 shadow-2xl"
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-red-100 text-red-700">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 id="delete-upcoming-fixtures-title" className="text-lg font-extrabold text-blue-950">
+                  Delete fixtures?
+                </h2>
+                <p className="mt-1 text-sm text-slate-600">
+                  This will remove all {upcomingFixtureCount} saved upcoming fixture{upcomingFixtureCount === 1 ? '' : 's'}.
+                </p>
+              </div>
+            </div>
+
+            <p className="rounded-xl border border-red-100 bg-red-50 p-3 text-xs text-red-700">
+              This cannot be undone. Linked score data will also be removed. Live, paused, and completed
+              matches, along with unsaved fixture drafts, will be kept.
+            </p>
+
+            {deleteUpcomingError && (
+              <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+                {deleteUpcomingError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDeleteUpcomingConfirm(false);
+                  setDeleteUpcomingError(null);
+                }}
+                disabled={deletingUpcomingMatches}
+                className="rounded-xl bg-slate-100 px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-200 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleDeleteAllUpcomingMatches}
+                disabled={deletingUpcomingMatches || upcomingFixtureCount === 0}
+                className="rounded-xl bg-red-600 px-4 py-2 text-sm font-bold text-white transition hover:bg-red-700 disabled:opacity-50"
+              >
+                {deletingUpcomingMatches ? 'Deleting...' : 'Delete Fixtures'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

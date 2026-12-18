@@ -16,15 +16,19 @@ export default function PlayerAvatar({
   className = '',
 }: PlayerAvatarProps) {
   const [imgError, setImgError] = useState(false);
+  const resolvedPhotoUrl = photoUrl?.replace(
+    /^\/avatars\/player-(\d+)\.svg$/,
+    '/avatars/player-$1.jpg'
+  );
 
-  if (photoUrl && !imgError) {
+  if (resolvedPhotoUrl && !imgError) {
     return (
       <div
         className={`relative overflow-hidden rounded-full border-2 border-blue-200 bg-white flex-shrink-0 shadow-sm ${className}`}
         style={{ width: size, height: size }}
       >
         <img
-          src={photoUrl}
+          src={resolvedPhotoUrl}
           alt={name}
           onError={() => setImgError(true)}
           className="w-full h-full object-cover"

@@ -11,11 +11,12 @@ import {
   UserCheck,
   GitBranch,
 } from 'lucide-react';
+import ThemeToggleButton from '@/components/ThemeToggleButton';
 
 export default function Navbar() {
   return (
     <nav className="bg-gradient-to-r from-blue-600 via-blue-700 to-blue-800 border-b border-blue-800 px-6 py-3.5 sticky top-0 z-50 shadow-md">
-      <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
+      <div className="relative max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
         <Link href="/" className="flex items-center gap-2.5">
           <div className="relative w-14 h-12 flex-shrink-0">
             <Image
@@ -93,6 +94,7 @@ export default function Navbar() {
             New Match
           </Link>
         </div>
+        <ThemeToggleButton className="absolute right-0 top-0 z-10 md:static md:ml-2" />
       </div>
     </nav>
   );

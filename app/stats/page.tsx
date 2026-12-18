@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BarChart3, RefreshCw, Shield, Trophy } from 'lucide-react';
 import { supabase } from '@/lib/supabaseClient';
 
@@ -13,6 +13,11 @@ interface PlayerInfo {
 interface TeamInfo {
   id: string;
   name: string;
+}
+
+interface MatchStatusInfo {
+  id: string;
+  status: string;
 }
 
 interface StatsDelivery {
@@ -78,9 +83,18 @@ function createTotals(player: PlayerInfo, teamName: string): PlayerTotals {
 export default function StatsPage() {
   const [battingLeaders, setBattingLeaders] = useState<LeaderboardPlayer[]>([]);
   const [bowlingLeaders, setBowlingLeaders] = useState<LeaderboardPlayer[]>([]);
+  const [players, setPlayers] = useState<PlayerInfo[]>([]);
+  const [selectedAwardPlayerId, setSelectedAwardPlayerId] = useState('');
+  const [tournamentComplete, setTournamentComplete] = useState(false);
+  const [awardPublished, setAwardPublished] = useState(false);
+  const [awardSaving, setAwardSaving] = useState(false);
+  const [awardMessage, setAwardMessage] = useState<string | null>(null);
+  const [awardMessageIsError, setAwardMessageIsError] = useState(false);
+  const [awardSetupError, setAwardSetupError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshRequest, setRefreshRequest] = useState(0);
+  const awardSelectionDirty = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -95,16 +109,22 @@ export default function StatsPage() {
       }
 
       try {
-        const [playersResult, teamsResult, matchesResult, deliveriesResult] = await Promise.all([
-          supabase.from('players').select('id, team_id, name'),
-          supabase.from('teams').select('id, name'),
-          supabase.from('matches').select('id'),
-          supabase
-            .from('deliveries')
-            .select(
-              'match_id, batter_id, bowler_id, batter_runs, extra_runs, extra_type, is_wicket, wicket_type, dismissed_player_id'
-            ),
-        ]);
+        const [playersResult, teamsResult, matchesResult, deliveriesResult, awardResult] =
+          await Promise.all([
+            supabase.from('players').select('id, team_id, name'),
+            supabase.from('teams').select('id, name'),
+            supabase.from('matches').select('id, status'),
+            supabase
+              .from('deliveries')
+              .select(
+                'match_id, batter_id, bowler_id, batter_runs, extra_runs, extra_type, is_wicket, wicket_type, dismissed_player_id'
+              ),
+            supabase
+              .from('tournament_awards')
+              .select('player_id, is_published')
+              .eq('id', 'player_of_tournament')
+              .maybeSingle(),
+          ]);
 
         const queryError =
           playersResult.error ||
@@ -115,7 +135,11 @@ export default function StatsPage() {
 
         const players = (playersResult.data || []) as PlayerInfo[];
         const teams = (teamsResult.data || []) as TeamInfo[];
-        const validMatchIds = new Set((matchesResult.data || []).map((match) => match.id));
+        const matches = (matchesResult.data || []) as MatchStatusInfo[];
+        const validMatchIds = new Set(matches.map((match) => match.id));
+        const allMatchesComplete =
+          matches.length > 0 &&
+          matches.every((match) => match.status === 'completed' || match.status === 'abandoned');
         const deliveries = (deliveriesResult.data || []) as StatsDelivery[];
         const teamNames = new Map(teams.map((team) => [team.id, team.name]));
         const playersById = new Map(players.map((player) => [player.id, player]));
@@ -213,6 +237,13 @@ export default function StatsPage() {
         if (active) {
           setBattingLeaders(batting);
           setBowlingLeaders(bowling);
+          setPlayers(players);
+          setTournamentComplete(allMatchesComplete);
+          setAwardSetupError(awardResult.error?.message || null);
+          setAwardPublished(Boolean(awardResult.data?.is_published));
+          if (!awardSelectionDirty.current) {
+            setSelectedAwardPlayerId(awardResult.data?.player_id || '');
+          }
           setError(null);
         }
       } catch (loadError) {
@@ -242,6 +273,12 @@ export default function StatsPage() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'teams' }, () =>
         loadStats()
       )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'matches' }, () =>
+        loadStats()
+      )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tournament_awards' }, () =>
+        loadStats()
+      )
       .subscribe();
 
     const pollTimer = window.setInterval(() => {
@@ -257,6 +294,77 @@ export default function StatsPage() {
       supabase.removeChannel(channel);
     };
   }, [refreshRequest]);
+
+  const publishPlayerOfTournament = async () => {
+    if (!selectedAwardPlayerId || awardSetupError) return;
+
+    setAwardSaving(true);
+    setAwardMessage(null);
+    setAwardMessageIsError(false);
+    try {
+      const { error: saveError } = await supabase.from('tournament_awards').upsert(
+        {
+          id: 'player_of_tournament',
+          player_id: selectedAwardPlayerId,
+          is_published: true,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+      if (saveError) throw new Error(saveError.message);
+
+      awardSelectionDirty.current = false;
+      setAwardPublished(true);
+      setAwardMessage('Player of the Tournament published to the user stats page.');
+    } catch (saveError) {
+      console.error('Error publishing Player of the Tournament:', saveError);
+      setAwardMessageIsError(true);
+      setAwardMessage(
+        saveError instanceof Error ? saveError.message : 'Unable to publish the award.'
+      );
+    } finally {
+      setAwardSaving(false);
+    }
+  };
+
+  const removePlayerOfTournament = async () => {
+    if (!awardPublished) {
+      awardSelectionDirty.current = true;
+      setSelectedAwardPlayerId('');
+      setAwardMessage(null);
+      setAwardMessageIsError(false);
+      return;
+    }
+
+    setAwardSaving(true);
+    setAwardMessage(null);
+    setAwardMessageIsError(false);
+    try {
+      const { error: saveError } = await supabase.from('tournament_awards').upsert(
+        {
+          id: 'player_of_tournament',
+          player_id: null,
+          is_published: false,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+      if (saveError) throw new Error(saveError.message);
+
+      awardSelectionDirty.current = false;
+      setSelectedAwardPlayerId('');
+      setAwardPublished(false);
+      setAwardMessage('Published winner removed.');
+    } catch (saveError) {
+      console.error('Error removing Player of the Tournament:', saveError);
+      setAwardMessageIsError(true);
+      setAwardMessage(
+        saveError instanceof Error ? saveError.message : 'Unable to remove the published winner.'
+      );
+    } finally {
+      setAwardSaving(false);
+    }
+  };
 
   const topRunScorer = battingLeaders[0];
   const topWicketTaker = bowlingLeaders[0];
@@ -291,6 +399,92 @@ export default function StatsPage() {
           Could not load tournament stats: {error}
         </div>
       )}
+
+      <section className="rounded-2xl border border-amber-200 bg-gradient-to-r from-amber-50 via-white to-orange-50 p-5 shadow-sm">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-3">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
+              <Trophy className="h-5 w-5" />
+            </span>
+            <div>
+              <h2 className="font-extrabold text-blue-950">Player of the Tournament</h2>
+              <p className="mt-1 text-sm text-slate-600">
+                {awardSetupError
+                  ? 'Set up the award table in Supabase before publishing the winner.'
+                  : tournamentComplete
+                  ? 'All matches are finalized. Select and publish the award winner.'
+                  : 'Select and publish a player now. The public result appears after all matches are finalized.'}
+              </p>
+              {awardSetupError && (
+                <p className="mt-1 text-xs font-semibold text-amber-800">
+                  Run database/player-of-tournament-migration.sql in Supabase SQL Editor, then
+                  refresh this page.
+                </p>
+              )}
+              {awardPublished && (
+                <p className="mt-1 text-xs font-semibold text-emerald-700">
+                  {tournamentComplete
+                    ? 'A winner is currently published.'
+                    : 'The published result is hidden until all matches are finalized.'}
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-col gap-2 sm:w-[min(100%,520px)] sm:flex-row">
+            <select
+              aria-label="Select Player of the Tournament"
+              value={selectedAwardPlayerId}
+              disabled={players.length === 0 || awardSaving || Boolean(awardSetupError)}
+              onChange={(event) => {
+                awardSelectionDirty.current = true;
+                setSelectedAwardPlayerId(event.target.value);
+                setAwardMessage(null);
+                setAwardMessageIsError(false);
+              }}
+              className="min-w-0 flex-1 rounded-xl border border-blue-200 bg-white px-3 py-2 text-sm text-blue-950 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-50 disabled:text-slate-400"
+            >
+              <option value="">Select a player</option>
+              {players.map((player) => (
+                <option key={player.id} value={player.id}>
+                  {player.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={publishPlayerOfTournament}
+              disabled={
+                !selectedAwardPlayerId ||
+                awardSaving ||
+                Boolean(awardSetupError)
+              }
+              className="inline-flex shrink-0 items-center justify-center rounded-xl bg-amber-600 px-4 py-2 text-sm font-bold text-white transition hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {awardSaving ? 'Publishing...' : awardPublished ? 'Update winner' : 'Publish winner'}
+            </button>
+            {(selectedAwardPlayerId || awardPublished) && (
+              <button
+                type="button"
+                onClick={removePlayerOfTournament}
+                disabled={awardSaving || Boolean(awardSetupError)}
+                className="inline-flex shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-600 transition hover:border-red-200 hover:bg-red-50 hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {awardPublished ? 'Remove winner' : 'Clear'}
+              </button>
+            )}
+          </div>
+        </div>
+        {awardMessage && (
+          <p
+            role="status"
+            className={`mt-3 text-sm font-semibold ${
+              awardMessageIsError ? 'text-red-700' : 'text-emerald-700'
+            }`}
+          >
+            {awardMessage}
+          </p>
+        )}
+      </section>
 
       <div className="grid gap-4 md:grid-cols-2">
         <div className="flex items-center justify-between gap-4 rounded-2xl border border-blue-100 bg-white p-5 shadow-sm">

@@ -125,6 +125,10 @@ export default function MatchesPage() {
   const [deletingMatchId, setDeletingMatchId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [matchToDelete, setMatchToDelete] = useState<MatchWithTeams | null>(null);
+  const [showDeleteUpcomingConfirm, setShowDeleteUpcomingConfirm] = useState(false);
+  const [deletingUpcomingMatches, setDeletingUpcomingMatches] = useState(false);
+  const [deleteUpcomingError, setDeleteUpcomingError] = useState<string | null>(null);
+  const [deleteUpcomingNotice, setDeleteUpcomingNotice] = useState<string | null>(null);
   const [editingMatch, setEditingMatch] = useState<MatchWithTeams | null>(null);
   const [editForm, setEditForm] = useState<MatchEditForm | null>(null);
   const [savingMatchEdit, setSavingMatchEdit] = useState(false);
@@ -295,6 +299,50 @@ export default function MatchesPage() {
       );
     } finally {
       setDeletingMatchId(null);
+    }
+  };
+
+  const handleDeleteUpcomingMatches = async () => {
+    const upcomingIds = matches
+      .filter((match) => match.status === 'upcoming')
+      .map((match) => match.id);
+    if (upcomingIds.length === 0) {
+      setShowDeleteUpcomingConfirm(false);
+      return;
+    }
+
+    setDeletingUpcomingMatches(true);
+    setDeleteUpcomingError(null);
+    setDeleteUpcomingNotice(null);
+    try {
+      const { data, error } = await supabase
+        .from('matches')
+        .delete()
+        .in('id', upcomingIds)
+        .select('id');
+
+      if (error) throw error;
+
+      const deletedIds = (data || []).map((match) => match.id);
+      if (deletedIds.length !== upcomingIds.length) {
+        await fetchData();
+        throw new Error(
+          `Only ${deletedIds.length} of ${upcomingIds.length} upcoming matches were removed. Refresh and check your database permissions.`
+        );
+      }
+
+      const deletedIdSet = new Set(deletedIds);
+      setMatches((previous) => previous.filter((match) => !deletedIdSet.has(match.id)));
+      setShowDeleteUpcomingConfirm(false);
+      setDeleteUpcomingNotice(
+        `Deleted ${deletedIds.length} upcoming fixture${deletedIds.length === 1 ? '' : 's'} with all related innings, scorecards, and ball-by-ball data. Live, paused, and completed matches were kept.`
+      );
+    } catch (error) {
+      setDeleteUpcomingError(
+        error instanceof Error ? error.message : 'Failed to delete upcoming matches.'
+      );
+    } finally {
+      setDeletingUpcomingMatches(false);
     }
   };
 
@@ -522,10 +570,11 @@ export default function MatchesPage() {
       };
     })
     .filter((w) => Boolean(w.winnerTeam));
+  const upcomingMatchCount = matches.filter((match) => match.status === 'upcoming').length;
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-extrabold text-blue-950 flex items-center gap-2">
             <PlayCircle className="w-6 h-6 text-blue-600" />
@@ -533,7 +582,7 @@ export default function MatchesPage() {
           </h1>
           <p className="text-sm text-slate-600">Fixtures, live scoring console, and results</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <Link
             href="/matches/schedule"
             className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-2 rounded-xl text-xs font-bold shadow-xs transition"
@@ -560,8 +609,33 @@ export default function MatchesPage() {
               <span>View Fixtures</span>
             </Link>
           )}
+          <button
+            type="button"
+            onClick={() => {
+              setDeleteUpcomingError(null);
+              setShowDeleteUpcomingConfirm(true);
+            }}
+            disabled={deletingUpcomingMatches || upcomingMatchCount === 0}
+            className="flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-700 shadow-xs transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
+            title={`Delete all upcoming fixtures (${upcomingMatchCount}), preserving live and completed matches`}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>Delete Fixtures ({upcomingMatchCount})</span>
+          </button>
         </div>
       </div>
+
+      {deleteUpcomingNotice && (
+        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-800">
+          {deleteUpcomingNotice}
+        </div>
+      )}
+
+      {deleteUpcomingError && !showDeleteUpcomingConfirm && (
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">
+          {deleteUpcomingError}
+        </div>
+      )}
 
       {loading ? (
         <div className="text-center py-16 text-slate-500">Loading matches...</div>
@@ -851,7 +925,7 @@ export default function MatchesPage() {
                 </select>
               </label>
               <label className="text-xs font-bold text-blue-950 space-y-1.5">
-                <span>Date and time</span>
+                <span>Kickoff date and time</span>
                 <input
                   type="datetime-local"
                   required
@@ -860,6 +934,9 @@ export default function MatchesPage() {
                   onChange={(event) => setEditForm({ ...editForm, matchDate: event.target.value })}
                   className="w-full px-3 py-2.5 rounded-xl border border-blue-200 bg-white text-sm disabled:bg-slate-100"
                 />
+                <p className="text-[10px] font-medium text-slate-500">
+                  Saving this time updates the User dashboard countdown.
+                </p>
               </label>
               <label className="text-xs font-bold text-blue-950 space-y-1.5">
                 <span>Venue</span>
@@ -929,6 +1006,64 @@ export default function MatchesPage() {
               >
                 <Check className="w-4 h-4" />
                 {savingMatchEdit ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showDeleteUpcomingConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-blue-950/60 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-upcoming-title"
+            className="w-full max-w-md space-y-4 rounded-2xl border border-red-200 bg-white p-6 shadow-2xl"
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-red-100 text-red-700">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 id="delete-upcoming-title" className="text-lg font-extrabold text-blue-950">
+                  Delete fixtures?
+                </h3>
+                <p className="mt-1 text-sm text-slate-600">
+                  This will remove {upcomingMatchCount} upcoming fixture{upcomingMatchCount === 1 ? '' : 's'}.
+                </p>
+              </div>
+            </div>
+
+            <p className="rounded-xl border border-red-100 bg-red-50 p-3 text-xs text-red-700">
+              This cannot be undone. Linked score data will also be removed. Live, paused, and
+              completed matches will not be deleted.
+            </p>
+
+            {deleteUpcomingError && (
+              <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+                {deleteUpcomingError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDeleteUpcomingConfirm(false);
+                  setDeleteUpcomingError(null);
+                }}
+                disabled={deletingUpcomingMatches}
+                className="rounded-xl bg-slate-100 px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-200 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleDeleteUpcomingMatches}
+                disabled={deletingUpcomingMatches || upcomingMatchCount === 0}
+                className="rounded-xl bg-red-600 px-4 py-2 text-sm font-bold text-white transition hover:bg-red-700 disabled:opacity-50"
+              >
+                {deletingUpcomingMatches ? 'Deleting...' : 'Delete Fixtures'}
               </button>
             </div>
           </div>
